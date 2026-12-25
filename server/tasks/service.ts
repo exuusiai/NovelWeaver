@@ -1,4 +1,4 @@
-import { sql } from '../db.ts'
+import { sql } from '../core/db.ts'
 import { createRegistry } from '../harness/tools.ts'
 import { Executor } from '../harness/executor.ts'
 import { revisionWorkflow, taskWorkflows } from '../harness/workflows.ts'

@@ -1,8 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { sql } from '../server/db.ts'
-import { searchMemory } from '../server/memory.ts'
+import { sql } from '../server/core/db.ts'
+import { searchMemory } from '../server/memory/memory.ts'
 import { loadGolden, resolveProject } from './retrieval-core.ts'
 
 // 对照实验：词法混合检索（生产基线） vs 纯向量 vs RRF 融合。

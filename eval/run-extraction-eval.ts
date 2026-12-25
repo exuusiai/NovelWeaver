@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { baselinePathFor, resolveProject } from './retrieval-core.ts'
-import { sql } from '../server/db.ts'
+import { sql } from '../server/core/db.ts'
 
 // Usage: tsx eval/run-extraction-eval.ts [configPath] [--save-baseline]
 // Config example: eval/extraction-hobbit.json

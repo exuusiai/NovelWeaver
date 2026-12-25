@@ -112,7 +112,7 @@ globalThis.fetch = async (url, init) => {
 }
 
 const { app } = await import('../server/index.ts')
-const { sql } = await import('../server/db.ts')
+const { sql } = await import('../server/core/db.ts')
 const out = await mkdtemp(join(tmpdir(), 'nw-smoke-'))
 let browser, server
 try {
@@ -923,7 +923,7 @@ try {
   await wait('读者检验完成')
   console.log('PASS continuation task and toolbar while autosave is in flight')
   console.log('PASS one-click toolbar, hydrated goals, save-and-next, automatic blank-only writing and classic without preview')
-  const { setRuntimeConfig } = await import('../server/ai.ts')
+  const { setRuntimeConfig } = await import('../server/core/ai.ts')
   await go('创作首页')
   await click('创作新项目')
   await page.locator('.launch-format.game_script').click()

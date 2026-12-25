@@ -1,8 +1,8 @@
-import { bindSources } from '../provenance.ts'
-import { db, sql } from '../db.ts'
-import { estimateTokens } from '../memory.ts'
-import { analyzeManuscript, characterNameVariants } from '../analyzer.ts'
-import { getModelStatus } from '../ai.ts'
+import { bindSources } from '../core/provenance.ts'
+import { db, sql } from '../core/db.ts'
+import { estimateTokens } from '../memory/memory.ts'
+import { analyzeManuscript, characterNameVariants } from '../io/analyzer.ts'
+import { getModelStatus } from '../core/ai.ts'
 import { contentHash, analysisModelRequired, decodeRow } from './helpers.ts'
 
 export function updateAnalysisJob(jobId: string, values: { status?: string; stage?: string; progress?: number; message?: string; error?: string; result?: unknown }) {

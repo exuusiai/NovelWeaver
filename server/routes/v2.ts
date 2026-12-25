@@ -1,23 +1,23 @@
-import { readPolicy } from '../planning-policy.ts'
+import { readPolicy } from '../planning/planning-policy.ts'
 import { ledgerKeys } from '../../shared/planning.ts'
 import { isTransient } from '../../shared/transient.ts'
-import { chatCompletionStream, fastJsonCompletion } from '../ai.ts'
+import { chatCompletionStream, fastJsonCompletion } from '../core/ai.ts'
 import { readerSchema } from '../super-agent/reader-schema.ts'
-import { buildGenreContract, validateGenreAlignment } from '../genre-guard.ts'
+import { buildGenreContract, validateGenreAlignment } from '../formats/genre-guard.ts'
 import { contentHash, disconnectSignal, requireProject } from './helpers.ts'
 import multer from 'multer'
-import { extractText } from '../importer.ts'
-import { creationInput, oneClick, undoAdditions } from '../one-click.ts'
+import { extractText } from '../io/importer.ts'
+import { creationInput, oneClick, undoAdditions } from '../planning/one-click.ts'
 import { storedFormats } from '../../shared/formats.ts'
 import express from 'express'
 import { z } from 'zod'
-import { createNumberedChapter, type BeatOutline } from '../beat-chapters.ts'
-import { db, sql } from '../db.ts'
-import { getFormatProfile, listFormatProfiles } from '../formats.ts'
+import { createNumberedChapter, type BeatOutline } from '../planning/beat-chapters.ts'
+import { db, sql } from '../core/db.ts'
+import { getFormatProfile, listFormatProfiles } from '../formats/formats.ts'
 import {
   coarseToFineRoute,
   scanForeshadowingHealth,
-} from '../memory-graph.ts'
+} from '../memory/memory-graph.ts'
 import { attachReaderSnapshot, commitSceneResult, runSuperAgentSceneStream } from '../super-agent/writer-reader.ts'
 
 export const v2Router = express.Router()

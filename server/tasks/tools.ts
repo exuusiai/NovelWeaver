@@ -1,13 +1,13 @@
-import { GameScriptDocumentSchema, ScreenplayDocumentSchema, isScriptFormat } from '../format-renderers.ts'
+import { GameScriptDocumentSchema, ScreenplayDocumentSchema, isScriptFormat } from '../formats/format-renderers.ts'
 import { gameScriptIssues } from '../../shared/game-script.ts'
-import { chapterSecrets, leakedClauses, matchesProseRevision } from '../prose.ts'
+import { chapterSecrets, leakedClauses, matchesProseRevision } from '../core/prose.ts'
 import { screenplayIssues } from '../../shared/screenplay.ts'
-import { getFormatProfile } from '../formats.ts'
+import { getFormatProfile } from '../formats/formats.ts'
 import { z } from 'zod'
-import { sql } from '../db.ts'
-import { estimateTokens } from '../memory.ts'
-import { selectSettings, packContext, packPlanningContext, planningLine, type Selection } from '../context-selection.ts'
-import { precheckChapter } from '../review.ts'
+import { sql } from '../core/db.ts'
+import { estimateTokens } from '../memory/memory.ts'
+import { selectSettings, packContext, packPlanningContext, planningLine, type Selection } from '../memory/context-selection.ts'
+import { precheckChapter } from '../planning/review.ts'
 import {
   chapterEvidence,
   recordEvidence,
@@ -232,7 +232,7 @@ export function registerTaskTools(registry: ToolRegistry, adapters: Adapters) {
   registry.register({
     name: 'review.rules',
     version: '1.0.0',
-    source: 'server/review.ts:precheckChapter',
+    source: 'server/planning/review.ts:precheckChapter',
     effect: 'read',
     input: z.object({}),
     output: z.object({ issues: z.array(z.unknown()) }),

@@ -1,14 +1,14 @@
-import { readPolicy } from '../planning-policy.ts'
+import { readPolicy } from '../planning/planning-policy.ts'
 import { storedFormats } from '../../shared/formats.ts'
-import { createNumberedChapter, type BeatOutline } from '../beat-chapters.ts'
+import { createNumberedChapter, type BeatOutline } from '../planning/beat-chapters.ts'
 import { commitSceneResult } from '../super-agent/writer-reader.ts'
 import { readerSchema } from '../super-agent/reader-schema.ts'
 import { Router } from 'express'
 import { z } from 'zod'
-import { db, sql } from '../db.ts'
-import { chapterContentFingerprint } from '../importer.ts'
-import { getModelStatus, summarizeWithModel } from '../ai.ts'
-import { precheckChapter } from '../review.ts'
+import { db, sql } from '../core/db.ts'
+import { chapterContentFingerprint } from '../io/importer.ts'
+import { getModelStatus, summarizeWithModel } from '../core/ai.ts'
+import { precheckChapter } from '../planning/review.ts'
 import {
   asyncRoute, disconnectSignal, bindChapterToVolume, chapterSelect, contentHash, ensureDefaultVolume, volumeStats, normalizeChapterPositions, reorderPositionsByVolume, rebuildChapterMemory,
   removeChapterWithMemory, requireProject, saveChapterHistory,

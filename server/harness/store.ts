@@ -1,4 +1,4 @@
-import { db, sql } from '../db.ts'
+import { db, sql } from '../core/db.ts'
 import { digest } from './evidence.ts'
 import { runSchema, snapshotSchema, exportSchema } from './schemas.ts'
 import { ToolError, type Run } from './protocol.ts'

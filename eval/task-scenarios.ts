@@ -13,7 +13,7 @@ import {
 } from '../server/harness/store.ts'
 import { resolveTask } from '../server/tasks/resolve.ts'
 import { TaskEnvironment } from '../server/tasks/environment.ts'
-import { sql } from '../server/db.ts'
+import { sql } from '../server/core/db.ts'
 import type { Adapters, ArtifactGenerator } from '../server/harness/adapters.ts'
 import type { TaskInput, Artifact, ModelRole } from '../server/tasks/contracts.ts'
 import type { Run, Verification } from '../server/harness/protocol.ts'
@@ -485,7 +485,7 @@ scenario('旧任务标签兼容且同步SSE共用执行入口', async () => {
     assert(resolved.plan.profileId)
     if (task === 'analysis') assert.equal(resolved.plan.profileId, 'analysis.general')
   }
-  const { generate, generateStream } = await import('../server/ai.ts')
+  const { generate, generateStream } = await import('../server/core/ai.ts')
   const input = {
     projectId: f.projectId,
     task: 'analysis' as const,

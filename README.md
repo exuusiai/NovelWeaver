@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/Express-5-000000" alt="Express 5" />
   <img src="https://img.shields.io/badge/SQLite-FTS5%20%2B%20HippoRAG%20PPR-003b57" alt="SQLite FTS5 + HippoRAG PPR" />
   <img src="https://img.shields.io/badge/TypeScript-strict-3178c6" alt="TypeScript" />
-  <img src="https://img.shields.io/badge/tests-268%20passed-2ea44f" alt="tests" />
+  <img src="https://img.shields.io/badge/tests-276%20passed-2ea44f" alt="tests" />
   <img src="https://img.shields.io/badge/CI-GitHub%20Actions-2088ff" alt="ci" />
   <img src="https://img.shields.io/badge/%E8%AF%84%E6%B5%8B-%E5%9F%BA%E7%BA%BF%2B%E5%9B%9E%E5%BD%92%E9%97%A8-8b5cf6" alt="eval" />
 </p>
@@ -80,14 +80,6 @@
 
 ---
 
-## 📸 历史演示与界面预览
-
-[![NovelWeaver 历史版本演示](docs/demo/preview.gif)](https://github.com/exuusiai/NovelWeaver/releases/tag/demo-2026-10-16)
-
-> 以上录屏为早期基础版本演示；当前主干已全面升级至 **V3 三段式心流、Super Agent 双视角 Harness 与三大长篇体裁渲染**。
-
----
-
 ## 🚀 快速开始
 
 | 前置条件 | 版本要求 | 说明 |
@@ -109,7 +101,7 @@ pnpm dev
 
 # 4. 运行类型检查、全量测试与离线回归门
 pnpm typecheck
-NOVELWEAVER_DATA_DIR=:memory: pnpm test          # 264 passed (4 optional private-corpus tests skipped)
+NOVELWEAVER_DATA_DIR=:memory: pnpm test          # 276 项通过，另有 4 项依赖本地语料的测试自动跳过
 NOVELWEAVER_DATA_DIR=:memory: NOVELWEAVER_OFFLINE=1 AI_API_KEY= pnpm eval
 pnpm eval:harness                                # 20 项 Harness 离线验收
 pnpm eval:tasks                                  # 30 项任务适配离线验收
@@ -129,7 +121,7 @@ React 19 + Vite（米黄绘图纸 + 深绿墨色工作台 · 全局后台任务�
 Express 5（按域拆分路由 + v2 Super Agent / 剧本 / 游戏文案 / 一键工作流路由）
         ├── Layer 1 · Super Agent 导演与调度层（并行取证 · 流式分发 · 双级失败分流）
         ├── Layer 2 · 专职 Worker 池（Writer / 严格 JSON 剧本与游戏渲染器 / Rule & Genre Guard / 物理隔离 Blind Reader / 后台 Sleep Consolidator）
-        └── 传统核心模块（importer · analyzer · planner 两阶段按卷拆章 · review · exporter · backup）
+        └── 领域模块（core 基础服务 · memory 检索 · planning 规划与审查 · formats 体裁 · io 导入导出）
         ▼
 本地 SQLite WAL + FTS5 Trigram + 内存 HippoRAG PPR 稀疏图
   ├── L0 原文证据与版本绑定（chapters · memory_chunks · source_bindings）
@@ -145,30 +137,41 @@ Express 5（按域拆分路由 + v2 Super Agent / 剧本 / 游戏文案 / 一键
 ## 📁 目录结构
 
 ```text
-server/
-  ├── index.ts                 Express 应用入口与路由装配
-  ├── db.ts                    SQLite Schema、伴生扩展表、FTS5 触发器与演示种子
-  ├── ai.ts                    OpenAI 兼容网关（真流式 SSE、模型分级、自动截断重试）
-  ├── formats.ts               三大长篇体裁规范（novel / screenplay / game_script）
-  ├── format-renderers.ts      影视剧本 & 游戏文案 Zod 严格 JSON Schema 与确定性渲染器
-  ├── script-writer.ts         结构化剧本/游戏文案生成与自动修复循环
-  ├── genre-guard.ts           体裁与题材对齐契约守卫
-  ├── memory.ts                词法混合 + 门控向量检索 + 上下文组装
-  ├── memory-graph.ts          HippoRAG PPR 多跳检索 + Zep 双时序 + H-MEM 粗到细 + 伏笔巡检
-  ├── planner.ts               两阶段多调用大纲拆分（全书→分卷→按卷并发逐章）
-  ├── one-click.ts             一键初始化世界观、故事线、节拍与绑定章节
-  ├── super-agent/             Super Agent + Writer–Reader 双视角物理隔离闭环
-  ├── harness/ & tasks/        版本化 UTF-16 局部改稿 Harness 与 7 类任务契约
-  └── routes/                  按域拆分路由（projects / chapters / world / story / ingest / generate / v2 / harness / tasks）
-src/
-  ├── activity-context.tsx     跨页持久后台任务管理（转圈状态 / 未读小蓝点 / 暂停重编辑）
-  ├── pages/CreateHome.tsx     书架首页 + 书脊展开微画布 + 实时骨架预览（Live Blueprint）
-  ├── pages/StorylineStudio.tsx 统一「大纲与故事线」四级递归树 + 8 阶段伏笔 + 全书正文生成
-  ├── pages/WritingStudio.tsx  折叠式正文优先写作台 + 禅模式 + 划词悬浮栏 + Super Agent 副驾
-  └── components/              SuperAgentCopilot · PlotWorkshop · LiveBlueprint · OnboardingTour · Screenplay · GameScript 等
-eval/                          金标准（74 条检索查询）· 提取 GT · 基线 · 回归门 · Harness/Task 离线验收
-docs/                          架构文档、按钮排查审计报告、部署说明与交接记录
+NovelWeaver/
+├── server/
+│   ├── index.ts                Express 入口与路由装配
+│   ├── core/                   SQLite、模型网关、类型、备份、来源追踪与正文工具
+│   ├── memory/                 词法与向量检索、记忆图谱、上下文选择
+│   ├── planning/               大纲拆分、规划策略、一键创建、节拍与连续性审查
+│   ├── formats/                体裁规范、剧本生成、格式渲染与题材校验
+│   ├── io/                     文稿导入与分析、项目与成稿导出
+│   ├── routes/                 按业务划分的 HTTP 接口
+│   ├── harness/                版本化改稿工具、执行器与快照回放
+│   ├── tasks/                  任务契约、路由与执行环境
+│   └── super-agent/            Writer–Reader 双视角生成与校验
+├── src/
+│   ├── main.tsx                React 入口
+│   ├── App.tsx                 页面路由与应用上下文
+│   ├── pages/                  书架、大纲与故事线、写作台等页面
+│   └── components/             交互组件、创作工具与剧本预览
+├── shared/                     前后端共用的体裁、规划、正文与流式协议
+├── test/
+│   ├── server/                 服务端单元测试、API 与工作流测试
+│   ├── offline-setup.ts        Vitest 内存数据库与离线环境
+│   └── browser-workflows.mjs   浏览器端到端测试
+├── docs/
+│   ├── ARCHITECTURE.md         模块职责与数据模型
+│   ├── DEPLOYMENT.md           部署指南
+│   ├── planning-policy.md      篇幅预算与伏笔规划
+│   └── diagrams/               三张 SVG 流程图与交互蓝图
+└── eval/                       评测脚本、回归测试与契约导出
+    ├── baselines/              指标基线
+    ├── fixtures/               合成测试数据
+    ├── golden/                 金标准查询
+    └── reports/                实验报告
 ```
+
+前端与跨端集成测试位于 `test/` 根目录。运行 `pnpm harness:schemas` 和 `pnpm tasks:schemas` 可将工具与任务契约导出到 `eval/generated/`，生成文件由 Git 忽略。
 
 ---
 

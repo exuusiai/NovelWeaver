@@ -1,4 +1,4 @@
-import { db, sql } from '../db.ts'
+import { db, sql } from '../core/db.ts'
 import { captureProject, getRun, restoreProject, saveRun, snapshotRun } from '../harness/store.ts'
 import { ToolError, type Run } from '../harness/protocol.ts'
 import type { Executor } from '../harness/executor.ts'

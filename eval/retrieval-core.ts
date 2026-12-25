@@ -1,8 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { sql } from '../server/db.ts'
-import { searchMemory } from '../server/memory.ts'
+import { sql } from '../server/core/db.ts'
+import { searchMemory } from '../server/memory/memory.ts'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 export const GOLDEN_DIR = path.join(here, 'golden')

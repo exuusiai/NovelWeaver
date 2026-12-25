@@ -1,6 +1,6 @@
 import fs from 'node:fs'
-import { sql } from '../server/db.ts'
-import { bindSources, setMemoryScope } from '../server/provenance.ts'
+import { sql } from '../server/core/db.ts'
+import { bindSources, setMemoryScope } from '../server/core/provenance.ts'
 import { rebuildChapterMemory } from '../server/routes/helpers.ts'
 import { Executor } from '../server/harness/executor.ts'
 import { createRegistry } from '../server/harness/tools.ts'

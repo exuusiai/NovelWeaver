@@ -1,6 +1,6 @@
 import express from 'express'
-import { db, sql } from '../db.ts'
-import { chapterContentFingerprint, chunkText, isEffectivelyEmptyChapter, summarize } from '../importer.ts'
+import { db, sql } from '../core/db.ts'
+import { chapterContentFingerprint, chunkText, isEffectivelyEmptyChapter, summarize } from '../io/importer.ts'
 
 export const asyncRoute = (handler: (req: express.Request, res: express.Response) => Promise<unknown>) =>
   (req: express.Request, res: express.Response, next: express.NextFunction) => handler(req, res).catch(next)

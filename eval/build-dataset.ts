@@ -1,8 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { sql } from '../server/db.ts'
-import { getModelStatus, setRuntimeConfig, structuredCompletion } from '../server/ai.ts'
-import { parseModelJson } from '../server/analyzer.ts'
+import { sql } from '../server/core/db.ts'
+import { getModelStatus, setRuntimeConfig, structuredCompletion } from '../server/core/ai.ts'
+import { parseModelJson } from '../server/io/analyzer.ts'
 
 // 大纲提取流水线：从成品小说构建「单章大纲→正文」训练数据集。
 //
@@ -35,7 +35,7 @@ if (!getModelStatus().configured) {
 const project = sql.get<{ id: string; name: string; genre: string; premise: string }>(
   'SELECT id, name, genre, premise FROM projects WHERE name = ?', projectName)
 if (!project) {
-  console.error(`找不到项目「${projectName}」。可用项目：${sql.all('SELECT name FROM projects').map((row) => row.name).join(', ')}`)
+  console.error(`找不到项目「${projectName}」。可用项目：${sql.all<{ name: string }>('SELECT name FROM projects').map((row) => row.name).join(', ')}`)
   process.exit(1)
 }
 

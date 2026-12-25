@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import { formatReportMarkdown, loadGolden, resolveProject, runRetrievalEval } from './retrieval-core.ts'
-import { sql } from '../server/db.ts'
-import { expandedTerms, searchMemory } from '../server/memory.ts'
+import { sql } from '../server/core/db.ts'
+import { expandedTerms, searchMemory } from '../server/memory/memory.ts'
 
 // Usage: tsx eval/run-noise-analysis.ts [projectName]
 // 对每条金标准查询逐块分析 Top-8 中"疑似噪声"的构成：

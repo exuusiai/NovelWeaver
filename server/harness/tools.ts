@@ -1,9 +1,9 @@
-import { buildGenreContract, validateGenreAlignment } from '../genre-guard.ts'
+import { buildGenreContract, validateGenreAlignment } from '../formats/genre-guard.ts'
 import { z } from 'zod'
-import { db, sql } from '../db.ts'
-import { packContext, selectSettings } from '../context-selection.ts'
-import { estimateTokens } from '../memory.ts'
-import { bindSources, memoryScope, setMemoryScope, sourceBindings, visibilityReason } from '../provenance.ts'
+import { db, sql } from '../core/db.ts'
+import { packContext, selectSettings } from '../memory/context-selection.ts'
+import { estimateTokens } from '../memory/memory.ts'
+import { bindSources, memoryScope, setMemoryScope, sourceBindings, visibilityReason } from '../core/provenance.ts'
 import { contentHash, rebuildChapterMemory, saveChapterHistory } from '../routes/helpers.ts'
 import { defaultAdapters, type Adapters } from './adapters.ts'
 import { chapterEvidence, digest, readEvidence, type Evidence } from './evidence.ts'
@@ -180,7 +180,7 @@ export function createRegistry(adapters: Adapters = defaultAdapters()) {
   register({
     name: 'genre.check',
     version: '1.0.0',
-    source: 'server/genre-guard.ts',
+    source: 'server/formats/genre-guard.ts',
     effect: 'read',
     input: z.object({ contentText: z.string().min(1).max(200000), scope: z.enum(['full', 'scene', 'bootstrap', 'world', 'beats']).optional() }),
     output: z.object({ passed: z.boolean(), issues: z.array(z.string()), repairInstructions: z.string() }),
@@ -227,7 +227,7 @@ export function createRegistry(adapters: Adapters = defaultAdapters()) {
   register({
     name: 'memory.search',
     version: '1.0.0',
-    source: 'server/memory.ts:searchMemory',
+    source: 'server/memory/memory.ts:searchMemory',
     effect: 'read',
     input: z.object({
       query: z.string(),
@@ -256,7 +256,7 @@ export function createRegistry(adapters: Adapters = defaultAdapters()) {
   register({
     name: 'setting.select',
     version: '1.0.0',
-    source: 'server/context-selection.ts',
+    source: 'server/memory/context-selection.ts',
     effect: 'read',
     input: z.object({ query: z.string(), view: viewSchema }),
     output: selectionSchema,
@@ -269,7 +269,7 @@ export function createRegistry(adapters: Adapters = defaultAdapters()) {
   register({
     name: 'context.pack',
     version: '1.0.0',
-    source: 'server/context-selection.ts',
+    source: 'server/memory/context-selection.ts',
     effect: 'read',
     input: z.object({ tokenBudget: z.number().int().positive().max(50000) }),
     output: contextSchema,
@@ -908,7 +908,7 @@ function registerImpactAndCompact(registry: ToolRegistry, adapters: Adapters) {
   registry.register({
     name: 'impact.analyze',
     version: '1.0.0',
-    source: 'server/provenance.ts',
+    source: 'server/core/provenance.ts',
     effect: 'read',
     input: z.object({ chapterId: z.string() }),
     output: z.object({
@@ -1001,7 +1001,7 @@ function registerImpactAndCompact(registry: ToolRegistry, adapters: Adapters) {
   registry.register({
     name: 'memory.compact',
     version: '1.0.0',
-    source: 'server/context-selection.ts',
+    source: 'server/memory/context-selection.ts',
     effect: 'generate',
     estimateInputTokens: (_input, run) => estimateTokens(JSON.stringify(run.state.selection ?? {})) + 200,
     input: z.object({

@@ -1,6 +1,6 @@
 import { Router } from 'express'
 import { z } from 'zod'
-import { generate, generateStream } from '../ai.ts'
+import { generate, generateStream } from '../core/ai.ts'
 import { asyncRoute, disconnectSignal, requireProject } from './helpers.ts'
 import { taskInputSchema } from '../tasks/contracts.ts'
 import { previewTaskContext } from '../tasks/service.ts'

@@ -6,7 +6,7 @@ process.env.HARNESS_MODEL_ENABLED = '0'
 process.env.AI_API_KEY = ''
 const { createRegistry } = await import('../server/harness/tools.ts')
 const { runSchema, observationSchema, snapshotSchema, exportSchema } = await import('../server/harness/schemas.ts')
-const target = path.resolve(process.argv[2] || 'docs/handoff/harness-schemas.json')
+const target = path.resolve(process.argv[2] || 'eval/generated/harness-schemas.json')
 const schema = {
   schemaVersion: 'novelweaver.harness.v1',
   tools: createRegistry().catalog(),

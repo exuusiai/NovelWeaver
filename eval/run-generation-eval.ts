@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { assembleContext } from '../server/memory.ts'
+import { assembleContext } from '../server/memory/memory.ts'
 import { aggregateReport, countIncludedEvidence, formatGenerationReport, scoreGeneration, type GenerationCaseResult } from './generation-core.ts'
 
 // 生成质量评测：对固定任务集逐条走生产 /api/ai/generate 管线（真实网关），

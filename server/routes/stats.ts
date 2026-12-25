@@ -1,7 +1,7 @@
 import { Router } from 'express'
 import { z } from 'zod'
-import { sql } from '../db.ts'
-import { estimateTokens } from '../memory.ts'
+import { sql } from '../core/db.ts'
+import { estimateTokens } from '../memory/memory.ts'
 import { requireProject } from './helpers.ts'
 
 export const statsRouter = Router()

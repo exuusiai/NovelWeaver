@@ -1,7 +1,7 @@
 import { Router } from 'express'
 import { z } from 'zod'
-import { db, sql } from '../db.ts'
-import { characterNameVariants } from '../analyzer.ts'
+import { db, sql } from '../core/db.ts'
+import { characterNameVariants } from '../io/analyzer.ts'
 import { decodeRow, recordEntityEdit, refreshEntityMemory, requireProject, snapshotEntity } from './helpers.ts'
 
 export const worldRouter = Router()

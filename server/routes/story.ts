@@ -1,10 +1,10 @@
-import { readPolicy } from '../planning-policy.ts'
+import { readPolicy } from '../planning/planning-policy.ts'
 import { chapterSubject, numberedTitle } from '../../shared/formats.ts'
 import { Router } from 'express'
 import { z } from 'zod'
-import { db, sql } from '../db.ts'
-import { getModelStatus } from '../ai.ts'
-import { chapterOutlineMarkdown, decomposeOutline, matchPlanBeats, sameVolume, splitBook, splitVolume, splitVolumePlans, type OutlineDecomposition, type PlanBeat, outlineDecompositionSchema } from '../planner.ts'
+import { db, sql } from '../core/db.ts'
+import { getModelStatus } from '../core/ai.ts'
+import { chapterOutlineMarkdown, decomposeOutline, matchPlanBeats, sameVolume, splitBook, splitVolume, splitVolumePlans, type OutlineDecomposition, type PlanBeat, outlineDecompositionSchema } from '../planning/planner.ts'
 import { asyncRoute, decodeRow, disconnectSignal, reorderPositionsByVolume, removeStalePlannedChapter, requireProject } from './helpers.ts'
 
 const projectBeats = (id: string) => sql.all<PlanBeat>(

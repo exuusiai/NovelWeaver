@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
-import { sql } from '../db.ts'
-import { sourceBindings } from '../provenance.ts'
+import { sql } from '../core/db.ts'
+import { sourceBindings } from '../core/provenance.ts'
 import { ToolError } from './protocol.ts'
 
 export interface Evidence {

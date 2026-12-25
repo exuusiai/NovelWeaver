@@ -1,13 +1,13 @@
-import { isScriptFormat } from '../format-renderers.ts'
-import { writeScript } from '../script-writer.ts'
-import { chapterSecrets, leakedClauses, matchesProseRevision, writingBeat } from '../prose.ts'
+import { isScriptFormat } from '../formats/format-renderers.ts'
+import { writeScript } from '../formats/script-writer.ts'
+import { chapterSecrets, leakedClauses, matchesProseRevision, writingBeat } from '../core/prose.ts'
 import { chapterGoal, beatGoal } from '../../shared/prose.ts'
 import { longFormat } from '../../shared/formats.ts'
-import { buildGenreContract, validateGenreAlignment } from '../genre-guard.ts'
+import { buildGenreContract, validateGenreAlignment } from '../formats/genre-guard.ts'
 import { jsonrepair } from 'jsonrepair'
-import { db, sql } from '../db.ts'
-import { chatCompletionStream, fastJsonCompletion, getModelStatus, getStrongModel } from '../ai.ts'
-import { getFormatProfile, type FormatProfile, type FormatType } from '../formats.ts'
+import { db, sql } from '../core/db.ts'
+import { chatCompletionStream, fastJsonCompletion, getModelStatus, getStrongModel } from '../core/ai.ts'
+import { getFormatProfile, type FormatProfile, type FormatType } from '../formats/formats.ts'
 import {
   coarseToFineRoute,
   consolidateSceneMemory,
@@ -15,8 +15,8 @@ import {
   scanForeshadowingHealth,
   type ForeshadowingAlert,
   type ForeshadowingStage,
-} from '../memory-graph.ts'
-import { parseModelJson } from '../analyzer.ts'
+} from '../memory/memory-graph.ts'
+import { parseModelJson } from '../io/analyzer.ts'
 import { contentHash, rebuildChapterMemory, saveChapterHistory } from '../routes/helpers.ts'
 
 export interface TargetReaderEffect {

@@ -3,8 +3,8 @@ process.env.NOVELWEAVER_DATA_DIR = ':memory:'
 // Static imports are hoisted before the env assignment above, so every server module
 // must be imported dynamically AFTER it — otherwise this test writes to the real DB.
 import { describe, expect, it } from 'vitest'
-const { sql } = await import('../server/db.ts')
-const { runReview } = await import('../server/review.ts')
+const { sql } = await import('../server/core/db.ts')
+const { runReview } = await import('../server/planning/review.ts')
 
 const stamp = () => new Date().toISOString()
 
