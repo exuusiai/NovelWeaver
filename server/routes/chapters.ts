@@ -10,7 +10,7 @@ import { chapterContentFingerprint } from '../importer.ts'
 import { getModelStatus, summarizeWithModel } from '../ai.ts'
 import { precheckChapter } from '../review.ts'
 import {
-  asyncRoute, disconnectSignal, bindChapterToVolume, chapterSelect, contentHash, ensureDefaultVolume, normalizeChapterPositions, reorderPositionsByVolume, rebuildChapterMemory,
+  asyncRoute, disconnectSignal, bindChapterToVolume, chapterSelect, contentHash, ensureDefaultVolume, volumeStats, normalizeChapterPositions, reorderPositionsByVolume, rebuildChapterMemory,
   removeChapterWithMemory, requireProject, saveChapterHistory,
 } from './helpers.ts'
 
@@ -30,11 +30,7 @@ chaptersRouter.get('/api/projects/:projectId/chapters', (req, res) => {
 chaptersRouter.get('/api/projects/:projectId/volumes', (req, res) => {
   requireProject(req.params.projectId)
   ensureDefaultVolume(req.params.projectId)
-  const volumes = sql.all<Record<string, unknown>>(`SELECT v.*,
-    (SELECT COUNT(*) FROM chapter_volume_bindings b WHERE b.volume_id=v.id) chapter_count,
-    (SELECT COALESCE(SUM(LENGTH(c.content)), 0) FROM chapter_volume_bindings b JOIN chapters c ON c.id=b.chapter_id WHERE b.volume_id=v.id) character_count
-    FROM volumes v WHERE v.project_id=? ORDER BY v.order_index`, req.params.projectId)
-  res.json(volumes)
+  res.json(volumeStats(req.params.projectId))
 })
 
 chaptersRouter.post('/api/projects/:projectId/volumes', (req, res) => {

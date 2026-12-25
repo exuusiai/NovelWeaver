@@ -82,6 +82,9 @@ export interface Project {
     chapters: number
     characters: number
     entities: number
+    roles: number
+    plotlines: number
+    foreshadowing: number
     events: number
     open_foreshadowing: number
     open_reviews: number
@@ -142,6 +145,8 @@ export interface ProjectStats {
   historyVersions: number
   tokenCalibration: { samples: number; avgRatio: number } | null
 }
+
+export type VolumeSummary = Pick<Volume, 'id' | 'title' | 'chapter_count' | 'character_count'>
 
 export interface Volume {
   updated_at: string

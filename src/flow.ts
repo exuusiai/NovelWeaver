@@ -11,6 +11,11 @@ export function transition(kind: 'open' | 'close' | 'dock' | 'shelf' | 'zen', up
   const root = document.documentElement
   root.dataset.flow = kind
   const view = document.startViewTransition(render)
+  // Escape or a quick reversal can skip the animation before its first frame.
+  // The DOM update still runs and finished still owns the cleanup.
+  void view.ready.catch(error => {
+    if (error.name !== 'AbortError') throw error
+  })
   current = view
   const skip = (e: KeyboardEvent) => { if (e.key === 'Escape') view.skipTransition() }
   document.addEventListener('keydown', skip)

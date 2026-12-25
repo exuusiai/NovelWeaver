@@ -11,7 +11,7 @@ import { buildDocx, buildEpub, buildMarkdown, buildTxt, manuscriptContentTypes, 
 import { buildProjectExport, assembleManuscriptVolumes } from '../project-export.ts'
 import { backupPath, listBackups } from '../backup.ts'
 import { setEmbeddingAuto, kickBackfill, getEmbeddingSweepState, embeddingStatus, setEmbeddingModel } from '../embeddings.ts'
-import { asyncRoute, disconnectSignal, decodeRow, ensureDefaultVolume, requireProject } from './helpers.ts'
+import { asyncRoute, disconnectSignal, decodeRow, ensureDefaultVolume, volumeStats, requireProject } from './helpers.ts'
 
 export const projectsRouter = Router()
 
@@ -66,27 +66,38 @@ projectsRouter.patch('/api/projects/:projectId/planning-policy', (req, res) => {
 })
 
 projectsRouter.get('/api/projects/:projectId', (req, res) => {
-  const project = requireProject(req.params.projectId)
-  const metrics = sql.get<Record<string, unknown>>(`SELECT
-    (SELECT COUNT(*) FROM chapters WHERE project_id = ?) chapters,
-    (SELECT COALESCE(SUM(LENGTH(content)), 0) FROM chapters WHERE project_id = ?) characters,
-    (SELECT COUNT(*) FROM entities WHERE project_id = ?) entities,
-    (SELECT COUNT(*) FROM events WHERE project_id = ?) events,
-    (SELECT COUNT(*) FROM foreshadowing WHERE project_id = ? AND status != 'resolved') open_foreshadowing,
-    (SELECT COUNT(*) FROM reviews WHERE project_id = ? AND status = 'open') open_reviews`,
-    req.params.projectId, req.params.projectId, req.params.projectId, req.params.projectId, req.params.projectId, req.params.projectId)
-  res.json({ ...project, metrics, planningPolicy: readPolicy(req.params.projectId) })
+  const id = req.params.projectId
+  const project = requireProject(id)
+  const metrics = sql.get(`SELECT
+    (SELECT COUNT(*) FROM chapters WHERE project_id = @id) chapters,
+    (SELECT COALESCE(SUM(LENGTH(content)), 0) FROM chapters WHERE project_id = @id) characters,
+    (SELECT COUNT(*) FROM entities WHERE project_id = @id) entities,
+    (SELECT COUNT(*) FROM entities WHERE project_id = @id AND type = 'character') roles,
+    (SELECT COUNT(*) FROM plotlines WHERE project_id = @id) plotlines,
+    (SELECT COUNT(*) FROM events WHERE project_id = @id) events,
+    (SELECT COUNT(*) FROM foreshadowing WHERE project_id = @id) foreshadowing,
+    (SELECT COUNT(*) FROM foreshadowing WHERE project_id = @id AND status != 'resolved') open_foreshadowing,
+    (SELECT COUNT(*) FROM reviews WHERE project_id = @id AND status = 'open') open_reviews`, { id })
+  // A preview must not create a default volume or send manuscript text.
+  const volumes = req.query.view === 'review' ? volumeStats(id).map(({ id, title, chapter_count, character_count }) =>
+    ({ id, title, chapter_count, character_count })) : undefined
+  res.json({ ...project, metrics, volumes, planningPolicy: readPolicy(id) })
 })
 
 projectsRouter.patch('/api/projects/:projectId', (req, res) => {
-  const body = z.object({ name: z.string().min(1).optional(), genre: z.string().optional(), premise: z.string().optional(), status: z.enum(['active', 'completed']).optional(), wordGoal: z.number().int().positive().optional() }).parse(req.body)
+  const body = z.object({
+    name: z.string().trim().min(1).optional(), genre: z.string().optional(), premise: z.string().optional(),
+    status: z.enum(['active', 'completed']).optional(), wordGoal: z.number().int().positive().optional(),
+    planningPolicy: policyPatch.optional(),
+  }).parse(req.body)
   const current = requireProject(req.params.projectId)
-  const policy = resolvePolicy(body.wordGoal ?? Number(current.word_goal), {}, readPolicy(req.params.projectId))
+  const goal = body.wordGoal ?? body.planningPolicy?.wordGoal ?? Number(current.word_goal)
+  const policy = resolvePolicy(goal, body.planningPolicy ?? {}, readPolicy(req.params.projectId))
   db.transaction(() => {
     sql.run(`UPDATE projects SET name=?, genre=?, premise=?, status=?, word_goal=?, updated_at=? WHERE id=?`,
       body.name ?? current.name, body.genre ?? current.genre, body.premise ?? current.premise,
-      body.status ?? current.status, body.wordGoal ?? current.word_goal, sql.now(), req.params.projectId)
-    if (body.wordGoal !== undefined) savePolicy(req.params.projectId, policy)
+      body.status ?? current.status, goal, sql.now(), req.params.projectId)
+    if (body.wordGoal !== undefined || body.planningPolicy) savePolicy(req.params.projectId, policy)
   })()
   res.json({ ...requireProject(req.params.projectId), planningPolicy: policy })
 })

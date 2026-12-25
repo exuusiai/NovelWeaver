@@ -40,6 +40,44 @@ describe('API 基础', () => {
   })
 })
 
+describe('书架作品概览', () => {
+  it('分卷统计只包含当前项目，伏笔总数包含已回收项', async () => {
+    const { data: project } = await call('POST', '/api/projects', { name: '灯塔' })
+    const root = '/api/projects/' + project.id
+    await call('POST', root + '/chapters', { title: '退潮', content: '海水退去' })
+    await call('POST', root + '/chapters', { title: '计划章' })
+    await call('POST', root + '/volumes', { title: '归来' })
+    await call('POST', root + '/entities', { type: 'character', name: '林雾' })
+    await call('POST', root + '/entities', { type: 'location', name: '岸边' })
+    await call('POST', root + '/plotlines', { name: '寻人' })
+    await call('POST', root + '/foreshadowing', { title: '迷雾' })
+    await call('POST', root + '/foreshadowing', { title: '信号', status: 'resolved' })
+    const { data } = await call('GET', root + '?view=review')
+    expect(data.metrics).toMatchObject({
+      chapters: 2, characters: 4, entities: 2, roles: 1, plotlines: 1, foreshadowing: 2, open_foreshadowing: 1,
+    })
+    expect(data.volumes).toEqual([
+      { id: expect.any(String), title: '第一卷', chapter_count: 2, character_count: 4 },
+      { id: expect.any(String), title: '归来', chapter_count: 0, character_count: 0 },
+    ])
+    expect((await call('GET', root)).data.volumes).toBeUndefined()
+  })
+  it('书名和规划一起保存，规划验证失败时保留原作', async () => {
+    const { data } = await call('POST', '/api/projects', { name: '原作' })
+    const root = '/api/projects/' + data.id
+    const invalid = await call('PATCH', root, { name: '无效', planningPolicy: { plannedVolumes: 0 } })
+    expect(invalid.status).toBe(400)
+    expect((await call('GET', root)).data.name).toBe('原作')
+    const planningPolicy = { wordGoal: 320000, plannedVolumes: 4, targetWordsPerChapter: 2000, foreshadowingDensity: 'high' }
+    const result = await call('PATCH', root, { name: '潮汐', premise: '归航', planningPolicy })
+    expect(result.status).toBe(200)
+    expect((await call('GET', root + '?view=review')).data).toMatchObject({
+      name: '潮汐', premise: '归航', word_goal: 320000,
+      planningPolicy: { ...planningPolicy, plannedChaptersPerVolume: 40 },
+    })
+  })
+})
+
 describe('章节历史与预检', () => {
   let projectId = ''
   let chapterId = ''

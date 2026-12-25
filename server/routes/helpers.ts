@@ -86,6 +86,14 @@ export function saveChapterHistory(chapter: { id: string; project_id: string; ti
     chapter.id, chapter.id, CHAPTER_HISTORY_LIMIT)
 }
 
+export function volumeStats(projectId: string) {
+  return sql.all<Record<string, unknown>>(`SELECT v.*, COUNT(c.id) chapter_count,
+    COALESCE(SUM(LENGTH(c.content)), 0) character_count
+    FROM volumes v LEFT JOIN chapter_volume_bindings b ON b.volume_id=v.id
+    LEFT JOIN chapters c ON c.id=b.chapter_id AND c.project_id=v.project_id
+    WHERE v.project_id=? GROUP BY v.id ORDER BY v.order_index`, projectId)
+}
+
 export function ensureDefaultVolume(projectId: string) {
   const existing = sql.get<{ id: string }>('SELECT id FROM volumes WHERE project_id=? ORDER BY order_index LIMIT 1', projectId)
   if (existing) return existing.id
