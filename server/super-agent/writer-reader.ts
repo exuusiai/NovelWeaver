@@ -204,7 +204,8 @@ async function defaultBlindReader(input: BlindReaderInput, signal?: AbortSignal)
 严格规则：
 1. 你完全不知道作者的后续大纲或隐藏真相，只能根据「已读前文」和「当前这一场正文」形成理解。
 2. 严禁过度脑补正文没有提供的答案；如果没看懂某段冲突或人物动机，请诚实报告高困惑度（confusion 0~100）。
-3. 必须严格输出 JSON 对象，包含字段：
+3. summary 用第一人称说说刚读完的感受。rememberedClues 优先摘录让你在意的原文细节，suspicions 可以写有依据的后续猜测。
+4. 必须严格输出 JSON 对象，包含字段：
    knownFacts (string[]), suspicions (string[]), misconceptions (string[]), rememberedClues (string[]), openQuestions (string[]),
    emotions ({ curiosity: 0-100, tension: 0-100, surprise: 0-100, confusion: 0-100 }), summary (string, <= 80字)。`
 
@@ -237,6 +238,23 @@ async function defaultBlindReader(input: BlindReaderInput, signal?: AbortSignal)
     },
     summary: String(parsed.summary || fallback.summary),
   }
+}
+
+// Read the live editor buffer without invoking the writer or recording a snapshot.
+export async function readDraft(input: {
+  prose: string
+  goal: string
+  secretConstraints: string[]
+  targetReaderEffect: TargetReaderEffect
+}, formatProfile: FormatProfile, signal: AbortSignal) {
+  const readerState = await defaultBlindReader({
+    acceptedProseHistory: '', previousReaderSnapshot: null, candidateProse: input.prose, formatProfile,
+  }, signal)
+  const comparison = await defaultComparator({
+    readerState, goal: input.goal, secretConstraints: input.secretConstraints,
+    targetReaderEffect: input.targetReaderEffect, attempt: 0, maxRevisions: 1,
+  }, signal)
+  return { readerState, comparison }
 }
 
 async function defaultComparator(

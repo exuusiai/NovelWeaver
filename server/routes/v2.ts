@@ -18,7 +18,7 @@ import {
   coarseToFineRoute,
   scanForeshadowingHealth,
 } from '../memory/memory-graph.ts'
-import { attachReaderSnapshot, commitSceneResult, runSuperAgentSceneStream } from '../super-agent/writer-reader.ts'
+import { attachReaderSnapshot, commitSceneResult, readDraft, runSuperAgentSceneStream } from '../super-agent/writer-reader.ts'
 
 export const v2Router = express.Router()
 
@@ -387,6 +387,21 @@ v2Router.post('/api/projects/:projectId/memory/ppr-search', wrap(async (req, res
     excludeFuture: body.excludeFuture,
   })
   res.json(result)
+}))
+
+v2Router.post('/api/v2/super-agent/read-draft', wrap(async (req, res) => {
+  const input = z.object({
+    projectId: z.string().min(1),
+    prose: z.string().max(6000).regex(/\S/),
+    goal: z.string().default(''),
+    secretConstraints: z.array(z.string()).default([]),
+    targetReaderEffect: z.object({
+      shouldNotice: z.array(z.string()).optional(),
+      mustNotKnow: z.array(z.string()).optional(),
+    }).default({}),
+  }).parse(req.body)
+  const project = requireProject(input.projectId)
+  res.json(await readDraft(input, getFormatProfile(String(project.format_type)), disconnectSignal(res)))
 }))
 
 // True SSE Streaming Super Agent Writer-Reader Pipeline

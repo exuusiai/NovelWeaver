@@ -1,9 +1,12 @@
+import { useDensity } from '../density-context'
+import { GuideContext, GuideRibbon } from '../components/OnboardingTour'
+import { SlopRadar, type RevisionTarget } from '../components/SlopRadar'
 import { chapterGoal } from '../../shared/prose'
 import { useActivity } from '../activity-context'
 import { ScriptPreview } from '../components/Screenplay'
 import { chapterNumber, plannedUnitWords } from '../../shared/formats'
 import { CopyCandidate, WriteCandidate } from '../components/WriteCandidate'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { Maximize2, Type, PanelLeftClose, PanelLeftOpen, GripVertical, Bookmark, BookmarkCheck, BookOpen, Check, ChevronDown, Copy, EyeOff, ChevronLeft, ChevronRight, Eye, FilePlus2, Filter, FolderPlus, History, ListTree, Loader2, PanelRightClose, Pencil, Pin, PinOff, RotateCcw, Save, ShieldAlert, Sparkles, Target, Trash2, WandSparkles } from 'lucide-react'
 import { flushSync } from 'react-dom'
 import { transition } from '../flow'
@@ -44,6 +47,9 @@ function CopilotPanel({ visible, children }: { visible: boolean; children: React
 
 export function WritingStudio() {
   const { projectId, project, reloadProjects, bootstrap } = useProject()
+  const lite = useDensity().density === 'lite'
+  const tour = useContext(GuideContext)
+  const [step, setStep] = useState(1)
   const initializing = bootstrap?.status === 'running'
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
@@ -61,6 +67,7 @@ export function WritingStudio() {
   const [volumes, setVolumes] = useState<Volume[]>([])
   const [selectedId, setSelectedId] = useState(queryChapterId || sessionStorage.getItem('novelweaver.chapter') || '')
   const [draft, setDraft] = useState<Chapter | null>(null)
+  const guide = tour && tour.chapterId === draft?.id ? tour : null
   const [saving, setSaving] = useState(false)
   const [saved, setSaved] = useState(false)
   const [autosave, setAutosave] = useState<'saved' | 'pending' | 'saving' | 'error' | 'copied'>('saved')
@@ -85,8 +92,12 @@ export function WritingStudio() {
   }, [])
   const [split, setSplit] = useState(38)
   const panes = useRef<HTMLDivElement>(null)
-  const [panelOpen, setPanelOpen] = useState(() => Boolean(activeBeatId) || (localStorage.getItem('novelweaver.agent.open') !== '0' && window.innerWidth > 640))
-  const [panelPinned, setPanelPinned] = useState(() => localStorage.getItem('novelweaver.agent.pinned') !== '0')
+  const [workOpen, setWorkOpen] = useState(() => Boolean(activeBeatId) || (localStorage.getItem('novelweaver.agent.open') !== '0' && window.innerWidth > 640))
+  const [workPinned, setPanelPinned] = useState(() => localStorage.getItem('novelweaver.agent.pinned') !== '0')
+  const [liteOpen, setLiteOpen] = useState(true)
+  const panelOpen = lite ? liteOpen : workOpen
+  const panelPinned = lite || workPinned
+  const setPanelOpen = lite ? setLiteOpen : setWorkOpen
   const [prompt, setPrompt] = useState(defaultPrompt)
   const [task, setTask] = useState<'chapter_outline' | 'prose'>('prose')
   const [generating, setGenerating] = useState(false)
@@ -256,8 +267,8 @@ export function WritingStudio() {
     undoAdoptRef.current = null
     setPartial('')
   }, [selectedId])
-  useEffect(() => { localStorage.setItem('novelweaver.agent.open', panelOpen ? '1' : '0') }, [panelOpen])
-  useEffect(() => { localStorage.setItem('novelweaver.agent.pinned', panelPinned ? '1' : '0') }, [panelPinned])
+  useEffect(() => { localStorage.setItem('novelweaver.agent.open', workOpen ? '1' : '0') }, [workOpen])
+  useEffect(() => { localStorage.setItem('novelweaver.agent.pinned', workPinned ? '1' : '0') }, [workPinned])
   const previewVersion = useRef(0)
   useEffect(() => { previewVersion.current++; setContextReport(null); setPrecheckIssues(null) }, [prompt, task, draft?.id])
   useEffect(() => {
@@ -615,7 +626,9 @@ export function WritingStudio() {
     draftRef.current = { ...latest, content: current.slice(0, record.start) + cleaned + current.slice(record.end) }
     setDraft(draftRef.current)
     setPassage(undefined)
-    setAdoptionNotice(await save() ? '已替换选中段落并保存，可在历史版本中恢复。' : '已在编辑器里替换，请重试保存。')
+    const persisted = await save()
+    if (persisted) guide?.dismiss()
+    setAdoptionNotice(persisted ? '已替换选中段落并保存，可在历史版本中恢复。' : '已在编辑器里替换，请重试保存。')
   }
 
   const appendResult = async () => {
@@ -641,6 +654,7 @@ export function WritingStudio() {
       return
     }
     if (currentResult.generationId) adoptedIdsRef.current.add(currentResult.generationId)
+    guide?.dismiss()
     undoAdoptRef.current = { chapterId: draft.id, inserted: merged.slice(latest.content.length), start: latest.content.length, preAnchor, generationId: currentResult.generationId }
     sendFeedback(currentResult.generationId, 'appended')
     const after = await api<{ issues: Array<{ title: string }> }>(`/api/chapters/${draft.id}/precheck`).catch(error => {
@@ -684,6 +698,7 @@ export function WritingStudio() {
   }
 
   const refreshAfterCommit = async (advance = false) => {
+    guide?.dismiss()
     const rows = await api<Chapter[]>(`/api/projects/${projectId}/chapters`)
     void reloadProjects().catch(reportError)
     const current = draftRef.current
@@ -710,6 +725,7 @@ export function WritingStudio() {
         adopt: { sourceId: source.id, baseRevision: source.revision, number: nextNumber, formatType,
           beatId: activeBeatId || undefined, prose, readerState },
       })
+      guide?.dismiss()
       setChapters(rows => [...rows, row])
       void reloadProjects().catch(reportError)
       if (activeBeatId) setBeats(rows => rows.map(b => b.id === activeBeatId ? { ...b, chapter_id: row.id } : b))
@@ -733,21 +749,36 @@ export function WritingStudio() {
     }}>创建并绑定专属{unit}</Button>} />
   if (initializing) return <LoadingState label="正在准备世界观和开篇节拍…" />
   if (!chapters.length) return <EmptyState icon={<BookOpen />} title={`还没有${unit}`} text="创建后即可开始写作。" action={<Button onClick={addChapter}>创建首个{unit}</Button>} />
-  const showRail = railOpen && !focusMode
+  const showRail = !lite && railOpen && !focusMode
+  const targetRevision: RevisionTarget = (goal, range) => {
+    if (!draft || (range && draft.content.slice(range.start, range.end) !== range.text)) return
+    flushSync(() => {
+      setPanelOpen(true)
+      setCopilotTab('revise')
+      setPassage(range && { ...range, chapterId: draft.id })
+      setBarVisible(false)
+    })
+    assistantPanel.current?.scrollTo({ top: 0 })
+    assistantPanel.current?.scrollIntoView({ block: 'nearest' })
+    revision.current?.target(goal, range ? 'generate' : 'prefill')
+  }
   return <div className={`writing-layout ${focusMode ? 'is-zen' : ''} ${panelOpen ? 'ai-open' : 'ai-closed'} ${panelPinned ? 'ai-pinned' : 'ai-floating'} ${showRail ? '' : 'rail-closed'}`}>
     <div className="studio-bar">
-      <IconButton label={showRail ? '收起章节目录' : '展开章节目录'} aria-expanded={showRail} onClick={() => {
-        setRailOpen(!showRail)
-        localStorage.setItem('novelweaver.rail', showRail ? '0' : '1')
-        setFocusMode(false)
-      }}>{showRail ? <PanelLeftClose size={17} /> : <PanelLeftOpen size={17} />}</IconButton>
-      <div className="layout-modes" role="group" aria-label="写作布局">
-        {([['正文优先', 38], ['均衡双栏', 50], ['副驾宽屏', 60]] as const).map(([label, ratio]) =>
-          <button key={label} aria-label={label} title={`${label} · ${100 - ratio}/${ratio}`}
-            aria-pressed={panelOpen && panelPinned && split === ratio}
-            onClick={() => setLayout(ratio)}>{label}</button>)}
-      </div>
-      {draft && !showRail && <div className="chapter-nav-mobile"><IconButton label="新建章节" onClick={addChapter}><FilePlus2 size={16} /></IconButton><IconButton label="上一章" disabled={!prevChapter} onClick={() => prevChapter && void selectChapter(prevChapter.id)}><ChevronLeft size={16} /></IconButton><select value={draft.id} onChange={(event) => void selectChapter(event.target.value)} aria-label="跳转章节">{chapters.map((chapter) => <option key={chapter.id} value={chapter.id}>{String(chapter.position + 1).padStart(2, '0')} {chapter.title}</option>)}</select><IconButton label="下一章" disabled={!nextChapter} onClick={() => nextChapter && void selectChapter(nextChapter.id)}><ChevronRight size={16} /></IconButton></div>}
+      {guide && <GuideRibbon step={step} dismiss={guide.dismiss} />}
+      {!lite && <>
+        <IconButton label={showRail ? '收起章节目录' : '展开章节目录'} aria-expanded={showRail} onClick={() => {
+          setRailOpen(!showRail)
+          localStorage.setItem('novelweaver.rail', showRail ? '0' : '1')
+          setFocusMode(false)
+        }}>{showRail ? <PanelLeftClose size={17} /> : <PanelLeftOpen size={17} />}</IconButton>
+        <div className="layout-modes" role="group" aria-label="写作布局">
+          {([['正文优先', 38], ['均衡双栏', 50], ['副驾宽屏', 60]] as const).map(([label, ratio]) =>
+            <button key={label} aria-label={label} title={`${label} · ${100 - ratio}/${ratio}`}
+              aria-pressed={panelOpen && panelPinned && split === ratio}
+              onClick={() => setLayout(ratio)}>{label}</button>)}
+        </div>
+      </>}
+      {draft && !showRail && !guide && <div className="chapter-nav-mobile"><IconButton label="新建章节" onClick={addChapter}><FilePlus2 size={16} /></IconButton><IconButton label="上一章" disabled={!prevChapter} onClick={() => prevChapter && void selectChapter(prevChapter.id)}><ChevronLeft size={16} /></IconButton><select value={draft.id} onChange={(event) => void selectChapter(event.target.value)} aria-label="跳转章节">{chapters.map((chapter) => <option key={chapter.id} value={chapter.id}>{String(chapter.position + 1).padStart(2, '0')} {chapter.title}</option>)}</select><IconButton label="下一章" disabled={!nextChapter} onClick={() => nextChapter && void selectChapter(nextChapter.id)}><ChevronRight size={16} /></IconButton></div>}
       {!panelOpen && <IconButton label="打开创作副驾" onClick={() => { setFocusMode(false); setPanelOpen(true) }}><Sparkles size={18} /></IconButton>}
     </div>
     <div className="studio-body">
@@ -759,17 +790,31 @@ export function WritingStudio() {
     <section className="editor-pane">
       {draft && <>
         <header className="editor-toolbar"><div className="editor-actions">
-          <Button variant="secondary" onClick={() => {
-            setFocusMode(false)
-            setPanelOpen(true)
-            setCopilotTab('super')
-            superAgent.current?.generate()
-            requestAnimationFrame(() => {
-              assistantPanel.current?.scrollTo({ top: 0 })
-              assistantPanel.current?.scrollIntoView({ block: 'nearest' })
-            })
-          }}>一键写本章</Button>
-          <Badge tone={draft.status === 'revised' ? 'teal' : 'neutral'}>{draft.status === 'revised' ? '已修订' : '草稿'}</Badge>{draft.content_hash && draft.content_hash !== draft.analyzed_hash && <button className="stale-chip" onClick={() => navigate('/analysis')} title="本章正文已修改，人物/事件/事实仍基于旧稿；到分析中心重新分析后解除">分析基于旧稿</button>}<span className="save-state">{saved && <><Check size={14} /> 已保存</>}</span><IconButton label="阅读设置（字号/行距/宽度）" onClick={() => setReaderOpen(true)}><Type size={17} /></IconButton><IconButton label="历史版本" onClick={openHistory}><History size={17} /></IconButton><IconButton label={draft.bookmarked ? '取消书签' : '添加书签'} className={draft.bookmarked ? 'active' : ''} onClick={() => updateMark({ bookmarked: !draft.bookmarked })}>{draft.bookmarked ? <BookmarkCheck size={17} /> : <Bookmark size={17} />}</IconButton><IconButton label={draft.excluded ? '本章已设为保留但不导出' : '保留本章但不导出（备用稿）'} className={draft.excluded ? 'active' : ''} onClick={() => updateMark({ excluded: !draft.excluded })}><EyeOff size={17} /></IconButton><Button variant="secondary" {...tooltip('保存')} onClick={save} disabled={saving}>{saving ? <Loader2 className="spin" size={15} /> : <Save size={15} />} 保存</Button><IconButton label="删除当前章节" className="danger-icon" onClick={() => setDeleteOpen(true)}><Trash2 size={17} /></IconButton></div>
+          <SlopRadar key={draft.id} content={draft.content} revise={targetRevision} />
+          {!lite && <>
+            <Button variant="secondary" onClick={() => {
+              setFocusMode(false)
+              setPanelOpen(true)
+              setCopilotTab('super')
+              superAgent.current?.generate()
+              requestAnimationFrame(() => {
+                assistantPanel.current?.scrollTo({ top: 0 })
+                assistantPanel.current?.scrollIntoView({ block: 'nearest' })
+              })
+            }}>一键写本章</Button>
+            <Badge tone={draft.status === 'revised' ? 'teal' : 'neutral'}>{draft.status === 'revised' ? '已修订' : '草稿'}</Badge>
+            {draft.content_hash && draft.content_hash !== draft.analyzed_hash && <button className="stale-chip" onClick={() => navigate('/analysis')} title="本章正文已修改，人物/事件/事实仍基于旧稿；到分析中心重新分析后解除">分析基于旧稿</button>}
+            <span className="save-state">{saved && <><Check size={14} /> 已保存</>}</span>
+          </>}
+          <IconButton label="阅读设置（字号/行距/宽度）" onClick={() => setReaderOpen(true)}><Type size={17} /></IconButton>
+          <IconButton label="历史版本" onClick={openHistory}><History size={17} /></IconButton>
+          {!lite && <>
+            <IconButton label={draft.bookmarked ? '取消书签' : '添加书签'} className={draft.bookmarked ? 'active' : ''} onClick={() => updateMark({ bookmarked: !draft.bookmarked })}>{draft.bookmarked ? <BookmarkCheck size={17} /> : <Bookmark size={17} />}</IconButton>
+            <IconButton label={draft.excluded ? '本章已设为保留但不导出' : '保留本章但不导出（备用稿）'} className={draft.excluded ? 'active' : ''} onClick={() => updateMark({ excluded: !draft.excluded })}><EyeOff size={17} /></IconButton>
+          </>}
+          <Button variant="secondary" {...tooltip('保存')} onClick={save} disabled={saving}>{saving ? <Loader2 className="spin" size={15} /> : <Save size={15} />} 保存</Button>
+          {!lite && <IconButton label="删除当前章节" className="danger-icon" onClick={() => setDeleteOpen(true)}><Trash2 size={17} /></IconButton>}
+        </div>
           <IconButton className="zen-enter" label="禅模式" onClick={() => zen(true)}><Maximize2 size={17} /></IconButton>
         </header>
         {focusMode && <button className="zen-exit" onClick={() => zen(false)}>退出禅模式 <kbd>Esc</kbd></button>}
@@ -784,11 +829,11 @@ export function WritingStudio() {
               属性与摘要 {metaOpen ? '▴' : '▾'}
             </button>
           </div>
-          <div id="chapter-properties" className="chapter-drawer" inert={!metaOpen}><div>
+          <div id="chapter-properties" className="chapter-drawer" inert={lite || !metaOpen}><div>
           <div className="chapter-facts"><label><span>所属卷</span><select className="input" value={draft.volume_id || ''} onChange={(event) => moveChapter(event.target.value)}>{volumes.map((volume) => <option key={volume.id} value={volume.id}>{volume.title}</option>)}</select></label><label><span>视角</span><Input value={draft.pov} onChange={(event) => setDraft({ ...draft, pov: event.target.value })} placeholder="未指定" /></label><label><span>目标</span><div><Target size={14} /><Input type="number" value={draft.target_words} onChange={(event) => setDraft({ ...draft, target_words: Number(event.target.value) })} /></div></label><label><span>重要性</span><select className="input importance-select" value={draft.importance} onChange={(event) => updateMark({ importance: event.target.value as Chapter['importance'] })}><option value="normal">普通</option><option value="important">重要</option><option value="critical">关键</option></select></label></div><div className="summary-row"><Textarea className="summary-input" value={draft.summary} onChange={(event) => setDraft({ ...draft, summary: event.target.value })} placeholder="用一两句话记录本章的信息增量和状态变化……" rows={2} /><Button variant="secondary" className="summary-ai" onClick={rewriteSummary} disabled={summarizing || saving || wordCount < 40} title={wordCount < 40 ? '正文至少需要 40 字' : '用模型重写本章摘要'}>{summarizing ? <Loader2 className="spin" size={14} /> : <Sparkles size={14} />} AI 摘要</Button>{summarizing && <Button variant="ghost" onClick={summaryActivity.pause}>暂停并重新编辑</Button>}</div>{summaryNotice && <p className="summary-notice">{summaryNotice}</p>}
           </div></div>
         </div>}
-        {!focusMode && <section className={`chapter-outline ${outlineExpanded ? 'expanded' : ''}`}><header><button aria-expanded={outlineExpanded} onClick={() => setOutlineExpanded((value) => !value)}>{outlineExpanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />}<ListTree size={15} /><strong>本章细纲</strong>{draft.detailed_outline ? (draft.outline_source ? <Badge tone="teal">由全书大纲拆分</Badge> : <Badge>已有细纲</Badge>) : <Badge tone="amber">还没有细纲</Badge>}</button>{outlineExpanded && <Button variant="ghost" onClick={() => setOutlineEditing((value) => !value)}><Pencil size={13} /> {outlineEditing ? '预览' : '编辑'}</Button>}{!draft.detailed_outline && !outlineEditing && <Button variant="ghost" onClick={() => { setOutlineExpanded(true); setOutlineEditing(true) }}><Pencil size={13} /> 手写细纲</Button>}</header>{outlineExpanded && <div>
+        {!focusMode && !lite && <section className={`chapter-outline ${outlineExpanded ? 'expanded' : ''}`}><header><button aria-expanded={outlineExpanded} onClick={() => setOutlineExpanded((value) => !value)}>{outlineExpanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />}<ListTree size={15} /><strong>本章细纲</strong>{draft.detailed_outline ? (draft.outline_source ? <Badge tone="teal">由全书大纲拆分</Badge> : <Badge>已有细纲</Badge>) : <Badge tone="amber">还没有细纲</Badge>}</button>{outlineExpanded && <Button variant="ghost" onClick={() => setOutlineEditing((value) => !value)}><Pencil size={13} /> {outlineEditing ? '预览' : '编辑'}</Button>}{!draft.detailed_outline && !outlineEditing && <Button variant="ghost" onClick={() => { setOutlineExpanded(true); setOutlineEditing(true) }}><Pencil size={13} /> 手写细纲</Button>}</header>{outlineExpanded && <div>
           {draft.volume_title && <p className="outline-context">{draft.volume_title} · {volumes.find(v => v.id === draft.volume_id)?.summary || '暂无卷摘要'}</p>}
           {beat && <p className="outline-context">节拍 · {beat.title}　{[beat.goal, beat.conflict, beat.turn].filter(Boolean).join(' · ')}</p>}
           {outlineEditing ? <><Textarea rows={16} value={draft.detailed_outline} onChange={(event) => setDraft({ ...draft, detailed_outline: event.target.value })} placeholder="先手写构思，或用右侧创作 Agent 生成——写好后点保存细纲。" /><Button onClick={saveDetailedOutline}><Save size={14} /> 保存细纲</Button></> : draft.detailed_outline ? <MarkdownLike text={draft.detailed_outline} /> : <p className="outline-empty-hint">还没有细纲。<Button variant="ghost" onClick={() => { setOutlineExpanded(true); setOutlineEditing(true) }}><Pencil size={13} /> 手写</Button>或用右侧创作 Agent 生成。</p>}</div>}</section>}
@@ -840,7 +885,7 @@ export function WritingStudio() {
           }
         }
       }}><GripVertical size={14} /></div>}
-    <aside ref={assistantPanel} hidden={!panelOpen} className="ai-panel" style={{ flexBasis: split + '%' }}><header><div><WandSparkles size={18} /><div><strong>Super Agent 副驾</strong><span>{panelPinned ? '已固定在写作区' : '悬浮面板'}</span></div></div><span className="agent-panel-actions"><IconButton label={panelPinned ? '取消固定助手' : '固定助手'} onClick={() => setPanelPinned((value) => !value)}>{panelPinned ? <Pin size={17} /> : <PinOff size={17} />}</IconButton><IconButton label="收起助手" onClick={() => setPanelOpen(false)}><PanelRightClose size={18} /></IconButton></span></header>
+    <aside ref={assistantPanel} hidden={!panelOpen} className="ai-panel" style={{ flexBasis: split + '%' }}><header><div><WandSparkles size={18} /><div><strong>Super Agent 副驾</strong><span>{panelPinned ? '已固定在写作区' : '悬浮面板'}</span></div></div><span className="agent-panel-actions">{!lite && <IconButton label={panelPinned ? '取消固定助手' : '固定助手'} onClick={() => setPanelPinned((value) => !value)}>{panelPinned ? <Pin size={17} /> : <PinOff size={17} />}</IconButton>}<IconButton label="收起助手" onClick={() => setPanelOpen(false)}><PanelRightClose size={18} /></IconButton></span></header>
       <div className="copilot-tabs" role="group" aria-label="写作助手">
         <button aria-pressed={copilotTab === 'super'} className={copilotTab === 'super' ? 'active' : ''} onClick={() => setCopilotTab('super')}>双视角创作</button>
         <button aria-pressed={copilotTab === 'revise'} className={copilotTab === 'revise' ? 'active' : ''} onClick={() => setCopilotTab('revise')}>局部改稿</button>
@@ -850,9 +895,10 @@ export function WritingStudio() {
         <SuperAgentCopilot key={JSON.stringify([draft?.id, beat?.id, formatType])} ref={superAgent}
           projectId={projectId} chapter={draft} formatType={formatType} beat={beat} newChapter={newChapter}
           prepare={prepareDraft} onCommitted={refreshAfterCommit} hasNext={Boolean(nextChapter)}
+          initialSecret={guide?.secret} onRead={() => setStep(current => Math.max(current, 2))} revise={targetRevision}
           autoWrite={autoWrite} setAutoWrite={setAutoWrite} />
       </div>
-      <CopilotPanel visible={copilotTab === 'revise'}>{draft && <HarnessPanel ref={revision} key={draft.id} projectId={projectId} chapter={draft} selection={passage?.chapterId === draft.id ? passage : null} prepare={prepareDraft} onChanged={refreshAfterCommit} />}</CopilotPanel>
+      <CopilotPanel visible={copilotTab === 'revise'}>{draft && <HarnessPanel ref={revision} key={draft.id} projectId={projectId} chapter={draft} selection={passage?.chapterId === draft.id ? passage : null} prepare={prepareDraft} onProposed={() => setStep(3)} onChanged={refreshAfterCommit} />}</CopilotPanel>
       <CopilotPanel visible={copilotTab === 'classic'}><TaskPanel beat={beat} newChapter={newChapter} key={draft?.id} prepare={prepareDraft} onSaved={refreshAfterCommit} onRevise={() => setCopilotTab('revise')} projectId={projectId} chapter={draft} /></CopilotPanel>
       {copilotTab === 'classic' && <>
       <div className="agent-context"><span>上下文</span><Badge tone="teal">当前章节</Badge><Badge>人物状态</Badge><Badge>活跃剧情线</Badge><Badge>相关原文</Badge></div>

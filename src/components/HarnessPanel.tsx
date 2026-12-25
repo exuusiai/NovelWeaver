@@ -7,7 +7,10 @@ import type { Candidate, Observation, Run, Verification } from '../../server/har
 import { Button, Field, Input, Textarea } from './ui'
 import { DiffView } from './DiffView'
 
-export type RevisionHandle = { startSelection: () => void }
+export type RevisionHandle = {
+  startSelection: () => void
+  target: (goal: string, action: 'generate' | 'prefill') => void
+}
 type Props = {
   ref?: Ref<RevisionHandle>
   projectId: string
@@ -15,6 +18,7 @@ type Props = {
   selection: { start: number; end: number; text: string } | null
   prepare: () => Promise<Chapter | null>
   onChanged: () => Promise<void>
+  onProposed?: () => void
 }
 const reasonLabel: Record<string, string> = {
   needs_input: '请补充任务范围或明确视角身份',
@@ -64,7 +68,7 @@ const selectionReason: Record<string, string> = {
   'story_time_unset:narrative_order_only': '尚未填写故事时间，当前按叙事章节限制',
   character_identity_unset: '视角身份待指定',
 }
-export function HarnessPanel({ ref, projectId, chapter, selection, prepare, onChanged }: Props) {
+export function HarnessPanel({ ref, projectId, chapter, selection, prepare, onChanged, onProposed }: Props) {
   const panel = useRef<HTMLDetailsElement>(null)
   const [identities, setIdentities] = useState<Array<{ id: string; name: string; summary: string }>>([])
   const [holder, setHolder] = useState('')
@@ -171,7 +175,7 @@ export function HarnessPanel({ ref, projectId, chapter, selection, prepare, onCh
     if (result.status === 'error') throw new Error(result.error?.message ?? '工具调用失败。')
     return result
   }
-  const start = (target = scope) =>
+  const start = (target = scope, instruction = goal) =>
     work(async () => {
       const current = await prepare()
       if (!current) throw new Error('正文尚未保存，请先处理保存提示。')
@@ -189,7 +193,7 @@ export function HarnessPanel({ ref, projectId, chapter, selection, prepare, onCh
         projectId,
         chapterId: current.id,
         baseRevision: current.revision,
-        goal,
+        goal: instruction,
         range,
         pov: current.pov,
         holderId: holder || undefined,
@@ -200,19 +204,32 @@ export function HarnessPanel({ ref, projectId, chapter, selection, prepare, onCh
           .filter(Boolean),
       })
       setRun(next)
+      onProposed?.()
       setManual(current.content.slice(range.start, range.end))
     })
+  const showRevision = () => {
+    if (panel.current) {
+      panel.current.open = true
+      panel.current.scrollIntoView({ block: 'nearest' })
+    }
+    if (busy || run?.status === 'running' || run?.stopReason === 'created') {
+      setError('当前改稿尚未完成，请稍后再试。')
+      return false
+    }
+    return true
+  }
   useImperativeHandle(ref, () => ({
+    target(instruction, action) {
+      if (!showRevision()) return
+      const target = selection ? 'selection' : 'chapter'
+      setScope(target)
+      setGoal(instruction)
+      if (action === 'generate') void start(target, instruction)
+      else panel.current?.querySelector('textarea')?.focus()
+    },
     startSelection() {
-      if (panel.current) {
-        panel.current.open = true
-        panel.current.scrollIntoView({ block: 'nearest' })
-      }
+      if (!showRevision()) return
       setScope('selection')
-      if (busy || run?.status === 'running' || run?.stopReason === 'created') {
-        setError('当前改稿尚未完成，请稍后再试。')
-        return
-      }
       if (goal.trim()) void start('selection')
       else panel.current?.querySelector('textarea')?.focus()
     },

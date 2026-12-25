@@ -2,8 +2,8 @@ import { chapterGoal } from '../../shared/prose'
 import { ScriptPreview } from './Screenplay'
 import { useActivity } from '../activity-context'
 import { CopyCandidate, type NewChapterTarget } from './WriteCandidate'
-import { useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react'
-import { AlertTriangle, Check, CheckCircle2, Eye, Loader2, ShieldCheck, Sparkles } from 'lucide-react'
+import { useEffect, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from 'react'
+import { AlertTriangle, Check, Eye, Loader2, ShieldCheck, Sparkles } from 'lucide-react'
 import { commitProse, post, streamEvents } from '../api'
 import type { Chapter, FormatType, StoryBeat } from '../types'
 import { Badge, Button, Field, Textarea } from './ui'
@@ -25,6 +25,8 @@ interface Comparison {
   rewriteGuidance: string
   exitLevel: 'none' | 'exit_1_rewrite' | 'exit_2_replan'
 }
+
+type ReaderReview = { readerState: ReaderState; comparison: Comparison }
 
 interface ScoutReport {
   directHits: number
@@ -51,7 +53,7 @@ export type SceneEvent =
   | { type: 'delta'; text: string; attempt: number }
   | { type: 'adoptable'; prose: string; elapsedMs: number }
   | { type: 'guard'; data: { passed: boolean; issues: Array<{ type: string; severity: string; message: string }> } }
-  | { type: 'reader'; data: { readerState: ReaderState; comparison: Comparison } }
+  | { type: 'reader'; data: ReaderReview }
   | { type: 'done'; result: { guard: { passed: boolean }; prose: string; elapsedMs: number; readerState: ReaderState | null; comparison: Comparison | null } }
 
 interface Props {
@@ -65,6 +67,9 @@ interface Props {
   hasNext: boolean
   autoWrite: boolean
   setAutoWrite: (value: boolean) => void
+  initialSecret?: string
+  onRead: () => void
+  revise: (goal: string) => void
   onCommitted: (advance: boolean) => Promise<void>
 }
 
@@ -77,7 +82,7 @@ const VERDICT_LABEL: Record<string, string> = {
 }
 
 export function SuperAgentCopilot({ ref, projectId, chapter, formatType, beat, newChapter, prepare, onCommitted,
-  hasNext, autoWrite, setAutoWrite }: Props) {
+  hasNext, autoWrite, setAutoWrite, initialSecret, onRead, revise }: Props) {
   const isScript = formatType === 'screenplay' || formatType === 'game_script'
   const scriptLabel = formatType === 'game_script' ? '文案' : '剧本'
   const activeBeatId = beat?.id
@@ -89,7 +94,7 @@ export function SuperAgentCopilot({ ref, projectId, chapter, formatType, beat, n
     return () => { mounted.current = false }
   }, [])
   const [canWriteText, setCanWriteText] = useState('')
-  const [secretText, setSecretText] = useState('')
+  const [secretText, setSecretText] = useState(initialSecret ?? '')
   const [shouldNoticeText, setShouldNoticeText] = useState('')
   const [mustNotKnowText, setMustNotKnowText] = useState('')
   const [useStrongWriter, setUseStrongWriter] = useState(false)
@@ -147,9 +152,29 @@ export function SuperAgentCopilot({ ref, projectId, chapter, formatType, beat, n
 
   const splitLines = (s: string) => s.split('\n').map((x) => x.trim()).filter(Boolean)
 
+  const goalInput = useRef<HTMLTextAreaElement>(null)
+  const [reading, setReading] = useState(false)
+  const [readError, setReadError] = useState('')
+  const [draftReview, setDraftReview] = useState<ReaderReview & { prose: string }>()
+  const prose = chapter?.content.slice(0, 6000) ?? ''
+  const readDraft = () => activity.run(async controller => {
+    setReading(true)
+    setReadError('')
+    try {
+      const result = await post<ReaderReview>('/api/v2/super-agent/read-draft', {
+        projectId, prose, goal, secretConstraints: splitLines(secretText),
+        targetReaderEffect: { shouldNotice: splitLines(shouldNoticeText), mustNotKnow: splitLines(mustNotKnowText) },
+      }, controller.signal)
+      setDraftReview({ ...result, prose })
+      onRead()
+    } catch (cause) {
+      if (!controller.signal.aborted) setReadError((cause as Error).message)
+    } finally { setReading(false) }
+  })
+
   useImperativeHandle(ref, () => ({ generate: runScene }))
   const runScene = async () => {
-    if (!projectId || !chapter || running || committing) return
+    if (!projectId || !chapter || running || reading || committing) return
     if (ready && streamedProse.trim() && !window.confirm('换一版将替换当前尚未采纳的候选，继续吗？')) return
     await activity.run(writeScene)
   }
@@ -242,6 +267,7 @@ export function SuperAgentCopilot({ ref, projectId, chapter, formatType, beat, n
           setElapsedMs(ev.elapsedMs)
           if (ev.prose.trim() && !released) await release(ev.prose, null)
         } else if (ev.type === 'reader') {
+          onRead()
           latestReader.current = ev.data.readerState
           attachLateReview()
           setReaderState(ev.data.readerState)
@@ -335,9 +361,47 @@ export function SuperAgentCopilot({ ref, projectId, chapter, formatType, beat, n
     }
   }
 
+  const diagnostics = <>
+    {(streamedProse || ready) && <div className="sa-guard-status" role="status">
+      <ShieldCheck size={16} />规则与防泄密检查
+      <Badge tone={guardPassed === null ? 'neutral' : guardPassed ? 'teal' : 'red'}>
+        {paused ? '草稿未核验' : edited.current ? '已编辑，需复核' : guardPassed === null ? '检查中' : guardPassed ? '已通过' : '未通过'}
+      </Badge>
+    </div>}
+    {guardIssues.length > 0 && (
+      <div className="sa-guard-box">
+        <strong><AlertTriangle size={13} /> 规则与防泄密初检提示</strong>
+        {guardIssues.map((issue, idx) => (
+          <p key={idx} className={issue.severity === 'hard' ? 'hard' : 'soft'}>{issue.message}</p>
+        ))}
+      </div>
+    )}
+
+    {scout && (
+      <div className="sa-scout-pills">
+        <Badge tone="teal">并行取证 {scout.parallelMs}ms</Badge>
+        <Badge>直搜 {scout.directHits}</Badge>
+        <Badge>关联线索 {scout.multiHopHits}</Badge>
+        <Badge>有效事实 {scout.activeFacts}</Badge>
+        <Badge>伏笔 {scout.foreshadowingCount}</Badge>
+      </div>
+    )}
+  </>
   const canCommit = ready && !committing && chapter && streamedProse.trim()
   return (
     <div className="sa-copilot">
+      {chapter?.content.trim() && !running && <>
+        <div className="draft-reader">
+          <span>{chapter.content.length > 6000 ? '试读前 6000 字' : '只读本章正文'} · 不看大纲与秘密</span>
+          {reading ? <Button variant="ghost" onClick={activity.pause}>取消试读</Button> :
+            <Button onClick={readDraft} disabled={committing}><Eye size={15} />{draftReview ? '重新盲读' : '让 AI 当一次读者'}</Button>}
+        </div>
+        {readError && <p role="alert" className="generate-error">{readError}</p>}
+        {reading && <span role="status">小陈正在读这一章…</span>}
+        {draftReview && (draftReview.prose === prose
+          ? <ReaderCard {...draftReview} source="当前正文" revise={revise} />
+          : <span>试读的正文已改动，请重新盲读。</span>)}
+      </>}
       <ol className="agent-pipeline" aria-label="双视角写作进度">
         {['并行取证', '流式撰写', '规则防泄密', '盲测读者'].map((label, index) => {
           const skipped = index === 3 && skipReader && (phase < 4 || !readerState)
@@ -362,21 +426,6 @@ export function SuperAgentCopilot({ ref, projectId, chapter, formatType, beat, n
           <span>{stageMsg}</span>
           {elapsedMs > 0 && <small>{(elapsedMs / 1000).toFixed(1)}s</small>}
           {running && <Button variant="ghost" onClick={activity.pause}>暂停并重新编辑</Button>}
-        </div>
-      )}
-
-      {(streamedProse || ready) && <div className="sa-guard-status" role="status">
-        <ShieldCheck size={16} />规则与防泄密检查
-        <Badge tone={guardPassed === null ? 'neutral' : guardPassed ? 'teal' : 'red'}>
-          {paused ? '草稿未核验' : edited.current ? '已编辑，需复核' : guardPassed === null ? '检查中' : guardPassed ? '已通过' : '未通过'}
-        </Badge>
-      </div>}
-      {guardIssues.length > 0 && (
-        <div className="sa-guard-box">
-          <strong><AlertTriangle size={13} /> 规则与防泄密初检提示</strong>
-          {guardIssues.map((issue, idx) => (
-            <p key={idx} className={issue.severity === 'hard' ? 'hard' : 'soft'}>{issue.message}</p>
-          ))}
         </div>
       )}
 
@@ -416,51 +465,18 @@ export function SuperAgentCopilot({ ref, projectId, chapter, formatType, beat, n
         </div>
       )}
 
-      {readerState && comparison && (
-        <div className={`sa-reader-card ${comparison.passed ? 'passed' : 'failed'}`}>
-          <header>
-            <div>
-              {comparison.passed ? <CheckCircle2 size={15} /> : <ShieldCheck size={15} />}
-              <strong>盲测读者反馈</strong>
-            </div>
-            <Badge tone={comparison.passed ? 'teal' : 'red'}>{VERDICT_LABEL[comparison.verdict] || comparison.verdict}</Badge>
-          </header>
-          <p className="sa-reader-summary">{comparison.summary}</p>
-          <div className="sa-emotions">
-            {[
-              ['好奇', readerState.emotions.curiosity],
-              ['紧张', readerState.emotions.tension],
-              ['惊讶', readerState.emotions.surprise],
-              ['困惑', readerState.emotions.confusion],
-            ].map(([label, val]) => (
-              <div key={String(label)} className="sa-emo-row">
-                <span>{label}</span>
-                <div className="sa-emo-bar"><i style={{ width: `${Math.min(100, Math.max(0, Number(val)))}%` }} /></div>
-                <small>{val}</small>
-              </div>
-            ))}
-          </div>
-          <div className="sa-reader-lists">
-            {readerState.rememberedClues.length > 0 && <p><strong>记住线索：</strong>{readerState.rememberedClues.join('；')}</p>}
-            {readerState.suspicions.length > 0 && <p><strong>产生怀疑：</strong>{readerState.suspicions.join('；')}</p>}
-            {readerState.openQuestions.length > 0 && <p><strong>想追问：</strong>{readerState.openQuestions.join('；')}</p>}
-          </div>
-          {comparison.exitLevel === 'exit_2_replan' && (
-            <p className="sa-exit2-warn"><Eye size={13} /> 建议回到「大纲与故事线」调整信息揭示顺序。</p>
-          )}
-        </div>
-      )}
-      {scout && (
-        <div className="sa-scout-pills">
-          <Badge tone="teal">并行取证 {scout.parallelMs}ms</Badge>
-          <Badge>直搜 {scout.directHits}</Badge>
-          <Badge>关联线索 {scout.multiHopHits}</Badge>
-          <Badge>有效事实 {scout.activeFacts}</Badge>
-          <Badge>伏笔 {scout.foreshadowingCount}</Badge>
-        </div>
-      )}
+      {readerState && comparison ? (
+        <ReaderCard readerState={readerState} comparison={comparison} source="候选正文"
+          revise={instruction => {
+            if (chapter?.content.includes(streamedProse)) return revise(instruction)
+            // The uncommitted candidate is not the manuscript. Target the next writer pass.
+            const reference = '\n参考候选：' + streamedProse
+            setGoal(goal + '\n' + instruction + (goal.includes(reference) ? '' : reference))
+            goalInput.current?.focus()
+          }}>{diagnostics}</ReaderCard>
+      ) : (scout || streamedProse || guardIssues.length > 0) && <Diagnostics>{diagnostics}</Diagnostics>}
 
-      <Button className="one-click" onClick={runScene} disabled={running || committing || !chapter}>
+      <Button className="one-click" onClick={runScene} disabled={running || reading || committing || !chapter}>
         {running ? <><Loader2 className="spin" size={15} />{generatedFrom.current && streamedProse && (ready || commitNotice) ? '后台盲测中…' : '正在写作…'}</> : paused ? '重新生成' : streamedProse ? '换一版' : '一键生成本章正文'}
       </Button>
       <label className="sa-check">
@@ -470,7 +486,7 @@ export function SuperAgentCopilot({ ref, projectId, chapter, formatType, beat, n
         <Field label="微调本场目标（可选）">
           <Textarea
             rows={3}
-            value={goal}
+            ref={goalInput} value={goal}
             onChange={(e) => setGoal(e.target.value)}
             placeholder={formatType === 'game_script' ? '可留空，或指定任务目标、玩家选项和状态变化' : formatType === 'screenplay' || formatType === 'short_drama'
               ? '例如：第3场 内景 档案室 夜，主角试探管理员，对白暗藏锋芒但不能点破真相'
@@ -479,7 +495,7 @@ export function SuperAgentCopilot({ ref, projectId, chapter, formatType, beat, n
         </Field>
 
       <details className="sa-settings">
-        <summary>信息边界与读者预期</summary>
+        <summary>高级约束与秘密</summary>
           <div className="sa-boundaries">
             <Field label="可写线索（每行一条）">
               <Textarea rows={2} value={canWriteText} onChange={(e) => setCanWriteText(e.target.value)} placeholder="角色可观察到的动作、对话、细节" />
@@ -516,4 +532,64 @@ export function SuperAgentCopilot({ ref, projectId, chapter, formatType, beat, n
       </details>
     </div>
   )
+}
+
+function Diagnostics({ children }: { children: ReactNode }) {
+  return <details className="sa-diagnostics">
+    <summary>🔬 专业诊断</summary>
+    <div>{children}</div>
+  </details>
+}
+
+function ReaderCard({ readerState, comparison, source, revise, children }: ReaderReview & {
+  source: string
+  revise: (goal: string) => void
+  children?: ReactNode
+}) {
+  const detail = readerState.rememberedClues[0] || readerState.knownFacts[0]
+  const guess = readerState.suspicions[0] || readerState.openQuestions[0]
+  const focus = detail ? `围绕「${detail}」，` : ''
+  return <section className="sa-reader-card">
+    <header>
+      <div><b className="reader-avatar" aria-hidden="true">陈</b><strong>普通读者「小陈」读后感</strong></div>
+      <small>{source}</small>
+    </header>
+    <dl>
+      <dt>刚读完的感受</dt><dd>{readerState.summary}</dd>
+      <dt>最在意的细节</dt><dd>{detail || '还没有哪处细节让我特别留意。'}</dd>
+      <dt>对后续的猜测</dt><dd>{guess || '接下来会发生什么，我还猜不准。'}</dd>
+    </dl>
+    <div className="reader-actions">
+      <Button onClick={() => revise(focus + '把真相藏深一点。保留线索，用动作或潜台词替换说破答案的旁白。')}>把真相藏深一点</Button>
+      <Button variant="secondary" onClick={() => revise(focus + '把线索挑明一点。加强一处读者能观察到的细节，保留悬念。')}>把线索挑明一点</Button>
+    </div>
+    <Diagnostics>
+      <div><Badge tone={comparison.passed ? 'teal' : 'red'}>{VERDICT_LABEL[comparison.verdict] || comparison.verdict}</Badge> 预期与实际反应</div>
+      <p className="sa-reader-summary">{comparison.summary}</p>
+      {comparison.rewriteGuidance && <p>{comparison.rewriteGuidance}</p>}
+      <div className="sa-emotions">
+        {[
+          ['好奇', readerState.emotions.curiosity],
+          ['紧张', readerState.emotions.tension],
+          ['惊讶', readerState.emotions.surprise],
+          ['困惑', readerState.emotions.confusion],
+        ].map(([label, val]) => (
+          <div key={String(label)} className="sa-emo-row">
+            <span>{label}</span>
+            <div className="sa-emo-bar"><i style={{ width: `${Math.min(100, Math.max(0, Number(val)))}%` }} /></div>
+            <small>{val}</small>
+          </div>
+        ))}
+      </div>
+      <div className="sa-reader-lists">
+        {readerState.rememberedClues.length > 0 && <p><strong>记住线索：</strong>{readerState.rememberedClues.join('；')}</p>}
+        {readerState.suspicions.length > 0 && <p><strong>产生怀疑：</strong>{readerState.suspicions.join('；')}</p>}
+        {readerState.openQuestions.length > 0 && <p><strong>想追问：</strong>{readerState.openQuestions.join('；')}</p>}
+      </div>
+      {comparison.exitLevel === 'exit_2_replan' && (
+        <p className="sa-exit2-warn"><Eye size={13} /> 建议回到「大纲与故事线」调整信息揭示顺序。</p>
+      )}
+      {children}
+    </Diagnostics>
+  </section>
 }

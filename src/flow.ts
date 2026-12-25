@@ -4,7 +4,7 @@ export const reduceMotion = () => window.matchMedia('(prefers-reduced-motion: re
 
 // Scope shared names to a single transition, including fast reversals.
 let current: ViewTransition | undefined
-export function transition(kind: 'open' | 'close' | 'dock' | 'shelf' | 'zen', update: () => void) {
+export function transition(kind: 'open' | 'close' | 'dock' | 'shelf' | 'zen' | 'density', update: () => void) {
   const render = () => flushSync(update)
   current?.skipTransition()
   if (!document.startViewTransition || reduceMotion()) return render()

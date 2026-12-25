@@ -1,3 +1,4 @@
+import { DensityProvider } from './density-context'
 import { ActivityProvider, ActivityViews } from './activity-context'
 import { lazy, Suspense } from 'react'
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
@@ -22,7 +23,7 @@ function RouteLoading() {
 
 export default function App() {
   return <BrowserRouter useTransitions={false}>
-    <ProjectProvider>
+    <DensityProvider><ProjectProvider>
       <ActivityProvider>
         <AppShell><ActivityViews render={location =>
           <Routes location={location}>
@@ -40,6 +41,6 @@ export default function App() {
           </Routes>
         } /></AppShell>
       </ActivityProvider>
-    </ProjectProvider>
+    </ProjectProvider></DensityProvider>
   </BrowserRouter>
 }

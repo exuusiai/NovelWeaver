@@ -1,5 +1,6 @@
 import { ActivityIcon, useActivities } from '../activity-context'
-import { OnboardingTour } from './OnboardingTour'
+import { useDensity } from '../density-context'
+import { GuideContext, OnboardingTour, type Guide } from './OnboardingTour'
 import { useEffect, useState } from 'react'
 import { NavLink, useLocation, useNavigate } from 'react-router-dom'
 import {
@@ -55,6 +56,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [paletteQuery, setPaletteQuery] = useState('')
   const [paletteIndex, setPaletteIndex] = useState(0)
   const home = location.pathname === '/'
+  const { density, setDensity } = useDensity()
+  const lite = !home && density === 'lite'
+  const [guide, setGuide] = useState<Guide | null>(null)
   const [narrow, setNarrow] = useState(() => matchMedia('(max-width: 860px)').matches)
   useEffect(() => {
     const media = matchMedia('(max-width: 860px)')
@@ -64,7 +68,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   }, [])
   const sidebarLabel = (label: string, hint = label) => ({
     'aria-label': label,
-    'data-tooltip': !home && (collapsed || narrow) ? hint : undefined,
+    'data-tooltip': !home && !lite && (collapsed || narrow) ? hint : undefined,
   })
   const [switching, setSwitching] = useState(false)
   const active = longFormat(project?.format_type)
@@ -147,8 +151,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     } finally { setSwitching(false) }
   }
 
-  const sidebarMode = home ? 'shelf-shell' : collapsed ? 'sidebar-collapsed' : pinned ? 'sidebar-pinned' : 'sidebar-floating'
-  return <div className={`app-shell ${sidebarMode}`}>
+  const sidebarMode = home || lite ? 'shelf-shell' : collapsed ? 'sidebar-collapsed' : pinned ? 'sidebar-pinned' : 'sidebar-floating'
+  return <div className={`app-shell ${sidebarMode}`} data-density={home ? undefined : density}>
     <ControlTooltip />
     <aside className="sidebar">
       <NavLink to="/" end className="brand" {...sidebarLabel('返回书架与创作首页', '返回书架')} onClick={event => {
@@ -162,10 +166,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <strong>NovelWeaver</strong>
             <span className="brand-hint" aria-hidden="true"><ArrowLeft size={13} />书架</span>
           </div>
-          {!home && project ? <ProjectSpine project={project} compact /> : <span className="brand-subtitle">叙事创作工作台</span>}
+          {!home && !lite && project ? <ProjectSpine project={project} compact /> : <span className="brand-subtitle">叙事创作工作台</span>}
         </div>
       </NavLink>
-      {!home && <>
+      {!home && !lite && <>
         <div className="project-switcher">
           <label htmlFor="active-project">当前项目</label>
           <div className="project-select-wrap"><select id="active-project" disabled={!projects.length} value={projectId} onChange={(event) => setProjectId(event.target.value)}>{projects.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select><ChevronDown size={15} /></div>
@@ -178,17 +182,28 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     <main className="main-area">
       <header className="topbar">
         <button className="collapse-button" onClick={() => setCollapsed((value) => !value)} {...tooltip(collapsed ? '展开侧栏' : '收起侧栏')}>{collapsed ? <Menu size={19} /> : <PanelLeftClose size={19} />}</button>
-        <div className="page-heading"><h1 tabIndex={-1}>{title}</h1>{subtitle && <p>{subtitle}</p>}</div>
+        <div className="page-heading"><h1 tabIndex={-1}>{lite && project ? project.name : title}</h1>{subtitle && <p>{subtitle}</p>}</div>
         <div className="top-actions">
-          <OnboardingTour hasProject={!!project} />
-          {!home && projectId && <div className="format-pill-switch" role="group" aria-label="创作体裁模式">
+          {!home && <div className="density-switch" role="group" aria-label="视图密度">
+            {(['lite', 'work'] as const).map(value => {
+              const label = value === 'lite' ? '轻聊态' : '工作台'
+              return <button key={value} {...tooltip(label + (value === 'lite' ? ' · 极简心流' : ' · 深度掌控'))}
+                aria-pressed={density === value} onClick={() => {
+                  if (density === value) return
+                  if (value === 'work') setGuide(null)
+                  setDensity(value)
+                }}>{label}</button>
+            })}
+          </div>}
+          <OnboardingTour onStart={setGuide} />
+          {!home && !lite && projectId && <div className="format-pill-switch" role="group" aria-label="创作体裁模式">
             {longFormats.map(id => <button key={id} {...tooltip(modes[id].label)} disabled={switching} aria-pressed={active === id}
               className={active === id ? 'active' : ''} onClick={() => void switchFormat(id).catch(reportError)}>{modes[id].short}</button>)}
           </div>}
-          {!home && <><button className="mobile-project-add" onClick={() => backHome(true)} {...tooltip('新建项目')}><Plus size={16} /></button><select className="mobile-project-select" disabled={!projects.length} value={projectId} onChange={(event) => setProjectId(event.target.value)} aria-label="切换项目">{projects.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></>}
+          {!home && !lite && <><button className="mobile-project-add" onClick={() => backHome(true)} {...tooltip('新建项目')}><Plus size={16} /></button><select className="mobile-project-select" disabled={!projects.length} value={projectId} onChange={(event) => setProjectId(event.target.value)} aria-label="切换项目">{projects.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></>}
           <button className="command-search" {...tooltip('搜索项目记忆与命令（⌘ K）')} onClick={() => { setPaletteOpen(true); setPaletteQuery(''); setPaletteIndex(0) }}><Search size={16} /><span>搜索项目记忆</span><kbd>⌘ K</kbd></button><button onClick={() => navigate('/settings')} className={`ai-status ${modelStatus?.verifiedAt ? '' : 'warning'}`} {...tooltip(modelStatus?.lastProbeError ? userMessage(modelStatus.lastProbeError) : statusLabel + ' · 打开设置')}><Sparkles size={15} /> {statusLabel}</button></div>
       </header>
-      {loading ? <LoadingState label="正在读取项目…" /> : home || projectId ? children : <div className="no-project"><BookOpenText size={34} /><h2>先创建一个故事项目</h2><p>从零构思，或创建后导入已有文稿。</p><Button onClick={() => navigate('/')}>前往创作首页</Button></div>}
+      {loading ? <LoadingState label="正在读取项目…" /> : home || projectId ? <GuideContext.Provider value={guide}>{children}</GuideContext.Provider> : <div className="no-project"><BookOpenText size={34} /><h2>先创建一个故事项目</h2><p>从零构思，或创建后导入已有文稿。</p><Button onClick={() => navigate('/')}>前往创作首页</Button></div>}
     </main>
     {actionError && <div role="alert" className="saved-toast error action-error"><span>{actionError}</span><Button variant="ghost" onClick={() => setActionError('')}>关闭</Button></div>}
     {paletteOpen && <div className="palette-backdrop" onMouseDown={(event) => { if (event.currentTarget === event.target) setPaletteOpen(false) }}>
