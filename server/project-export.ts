@@ -17,6 +17,10 @@ export function buildProjectExport(projectId: string) {
     events: sql.all<Record<string, unknown>>('SELECT * FROM events WHERE project_id = ? ORDER BY narrative_order', projectId).map(decodeRow),
     relations: sql.all('SELECT * FROM relations WHERE project_id = ?', projectId),
     foreshadowing: sql.all('SELECT * FROM foreshadowing WHERE project_id = ?', projectId),
+    foreshadowingMeta: sql.all(`SELECT m.* FROM foreshadowing_meta m JOIN foreshadowing f
+      ON f.id=m.foreshadowing_id WHERE f.project_id=?`, projectId),
+    beats: sql.all('SELECT * FROM story_beats WHERE project_id = ? ORDER BY order_index', projectId),
+    readerSnapshots: sql.all('SELECT * FROM reader_snapshots WHERE project_id = ? ORDER BY created_at', projectId),
     facts: sql.all('SELECT * FROM story_facts WHERE project_id = ? ORDER BY introduced_position, importance DESC', projectId),
     chapterOutlines: sql.all('SELECT * FROM chapter_outlines WHERE project_id = ? ORDER BY created_at', projectId),
     // 完整快照：以下为证据链与可复现性数据（正文记忆含向量可省重算；审查与

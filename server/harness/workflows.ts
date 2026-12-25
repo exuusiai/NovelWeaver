@@ -30,7 +30,7 @@ export const revisionWorkflow: Workflow = {
         view: view(run),
       }),
     },
-    { tool: 'context.pack', input: () => ({ tokenBudget: 5000 }) },
+    { tool: 'context.pack', input: () => ({ tokenBudget: 32000 }) },
     {
       tool: 'evidence.read',
       input: (run) => ({
@@ -68,7 +68,7 @@ export const adaptiveRevisionWorkflow: Workflow = {
       ? {
           ...step,
           input: (run) => ({
-            tokenBudget: Math.max(1, (run.adaptation?.plan.budget.contextTokens ?? 4000) - 1200),
+            tokenBudget: Math.max(1, (run.adaptation?.plan.budget.contextTokens ?? 48000) - 1200),
           }),
         }
       : step,

@@ -1,11 +1,15 @@
-import { useEffect, useState } from 'react'
-import { api, post } from '../api'
+import { useJobActivity } from '../activity-context'
+import { useRunPolling } from './useRunPolling'
+import { useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react'
+import { api, post, userMessage } from '../api'
 import type { Chapter } from '../types'
 import type { Candidate, Observation, Run, Verification } from '../../server/harness/protocol'
 import { Button, Field, Input, Textarea } from './ui'
 import { DiffView } from './DiffView'
 
+export type RevisionHandle = { startSelection: () => void }
 type Props = {
+  ref?: Ref<RevisionHandle>
   projectId: string
   chapter: Chapter
   selection: { start: number; end: number; text: string } | null
@@ -60,7 +64,8 @@ const selectionReason: Record<string, string> = {
   'story_time_unset:narrative_order_only': '尚未填写故事时间，当前按叙事章节限制',
   character_identity_unset: '视角身份待指定',
 }
-export function HarnessPanel({ projectId, chapter, selection, prepare, onChanged }: Props) {
+export function HarnessPanel({ ref, projectId, chapter, selection, prepare, onChanged }: Props) {
+  const panel = useRef<HTMLDetailsElement>(null)
   const [identities, setIdentities] = useState<Array<{ id: string; name: string; summary: string }>>([])
   const [holder, setHolder] = useState('')
   const [storyTick, setStoryTick] = useState(
@@ -130,7 +135,7 @@ export function HarnessPanel({ projectId, chapter, selection, prepare, onChanged
       .then((rows) => {
         const latest = rows.find((r) => r.chapterId === chapter.id)
         if (latest)
-          void api<Run>(`/api/harness/runs/${latest.id}`).then((r) => {
+          return api<Run>(`/api/harness/runs/${latest.id}`).then((r) => {
             if (!disposed) setRun((current) => current ?? r)
           })
       })
@@ -141,17 +146,13 @@ export function HarnessPanel({ projectId, chapter, selection, prepare, onChanged
       disposed = true
     }
   }, [projectId, chapter.id])
-  useEffect(() => {
-    if (!run || (run.status !== 'running' && run.stopReason !== 'created')) return
-    const timer = window.setInterval(() => {
-      void refresh(run.id).catch((e) => setError(e.message))
-    }, 600)
-    return () => window.clearInterval(timer)
-  }, [run?.id, run?.status, run?.stopReason])
+  useJobActivity(busy || run?.status === 'running' || run?.stopReason === 'created')
+  useRunPolling('harness', run, setRun, setError)
   useEffect(() => {
     setSelected(candidate?.patches.map((p) => p.id) ?? [])
     setAcknowledge(false)
   }, [candidate?.id])
+  useEffect(() => { setAcknowledge(false) }, [selected])
   const work = async (action: () => Promise<void>) => {
     setBusy(true)
     setError('')
@@ -170,17 +171,17 @@ export function HarnessPanel({ projectId, chapter, selection, prepare, onChanged
     if (result.status === 'error') throw new Error(result.error?.message ?? '工具调用失败。')
     return result
   }
-  const start = () =>
+  const start = (target = scope) =>
     work(async () => {
       const current = await prepare()
       if (!current) throw new Error('正文尚未保存，请先处理保存提示。')
       if (
-        scope === 'selection' &&
+        target === 'selection' &&
         (!selection || current.content.slice(selection.start, selection.end) !== selection.text)
       )
         throw new Error('选区已变化，请重新选择正文。')
       const range =
-        scope === 'selection' && selection
+        target === 'selection' && selection
           ? { start: selection.start, end: selection.end }
           : { start: 0, end: current.content.length }
       const next = await post<Run>('/api/harness/runs', {
@@ -201,6 +202,21 @@ export function HarnessPanel({ projectId, chapter, selection, prepare, onChanged
       setRun(next)
       setManual(current.content.slice(range.start, range.end))
     })
+  useImperativeHandle(ref, () => ({
+    startSelection() {
+      if (panel.current) {
+        panel.current.open = true
+        panel.current.scrollIntoView({ block: 'nearest' })
+      }
+      setScope('selection')
+      if (busy || run?.status === 'running' || run?.stopReason === 'created') {
+        setError('当前改稿尚未完成，请稍后再试。')
+        return
+      }
+      if (goal.trim()) void start('selection')
+      else panel.current?.querySelector('textarea')?.focus()
+    },
+  }))
   const verify = () =>
     work(async () => {
       await call('revision.verify', { patchIds: selected })
@@ -224,30 +240,32 @@ export function HarnessPanel({ projectId, chapter, selection, prepare, onChanged
       await onChanged()
     })
   return (
-    <details className="harness-panel" open>
+    <details className="harness-panel" ref={panel} open>
       <summary>一键润色与局部改稿</summary>
       <div className="harness-body">
         <Field label="修改要求">
           <Textarea rows={3} value={goal} onChange={(e) => setGoal(e.target.value)} />
         </Field>
-        <Field label="修改范围">
-          <select className="input" value={scope} onChange={(e) => setScope(e.target.value as typeof scope)}>
-            <option value="chapter">全章</option>
-            <option value="selection" disabled={!selection}>
-              选中段落{selection ? `（${selection.end - selection.start} 字）` : ''}
-            </option>
-          </select>
-        </Field>
-        <Field label="视角身份">
-          <select className="input" value={holder} onChange={(e) => setHolder(e.target.value)}>
-            <option value="">按当前视角名称匹配</option>
-            {identities.map((i) => (
-              <option key={i.id} value={i.id}>
-                {i.name} · {i.summary.slice(0, 30)} · {i.id.slice(-6)}
+        <div className="harness-options">
+          <Field label="修改范围">
+            <select className="input" value={scope} onChange={(e) => setScope(e.target.value as typeof scope)}>
+              <option value="chapter">全章</option>
+              <option value="selection" disabled={!selection}>
+                选中段落{selection ? `（${selection.end - selection.start} 字）` : ''}
               </option>
-            ))}
-          </select>
-        </Field>
+            </select>
+          </Field>
+          <Field label="视角身份">
+            <select className="input" value={holder} onChange={(e) => setHolder(e.target.value)}>
+              <option value="">按当前视角名称匹配</option>
+              {identities.map((i) => (
+                <option key={i.id} value={i.id}>
+                  {i.name} · {i.summary.slice(0, 30)} · {i.id.slice(-6)}
+                </option>
+              ))}
+            </select>
+          </Field>
+        </div>
         <Field label="故事时间刻度（整数，可留空）">
           <Input
             type="number"
@@ -264,21 +282,22 @@ export function HarnessPanel({ projectId, chapter, selection, prepare, onChanged
             placeholder="人物名、关键事实或必须保留的原句"
           />
         </Field>
-        <Button onClick={start} disabled={busy || run?.status === 'running' || !chapter.content.length}>
+        <Button onClick={() => start()} disabled={busy || run?.status === 'running' || run?.stopReason === 'created' || !goal.trim() || !chapter.content.trim()}>
           {busy ? '处理中…' : '生成改稿候选'}
         </Button>
         {error && (
           <p role="alert" className="harness-error">
-            {error}
+            {userMessage(error)}
           </p>
         )}
         {run && (
           <>
             <p className="harness-status">
-              {run.status === 'running' ? '执行中' : reasonLabel[run.stopReason] || run.stopReason} · {run.costs.calls}/
+              {run.status === 'running' ? '执行中' : reasonLabel[run.stopReason] || '已停止'} · {run.costs.calls}/
               {run.budget.maxCalls} 次调用 · {run.costs.inputTokens + run.costs.outputTokens}/{run.budget.maxTokens}{' '}
               Token（估算/服务商记录）
             </p>
+            {run.steps.at(-1)?.observation.error && <p role="alert">{userMessage(run.steps.at(-1)?.observation.error?.message)}</p>}
             <div className="harness-actions">
               {run.status === 'running' ? (
                 <>
@@ -364,19 +383,19 @@ export function HarnessPanel({ projectId, chapter, selection, prepare, onChanged
                     <strong>程序检查</strong>
                     {verification.program.map((c) => (
                       <p key={c.name} data-status={c.status}>
-                        {checkStatus[c.status]} · {checkLabel[c.name] ?? c.name}：{c.detail}
+                        {checkStatus[c.status]} · {checkLabel[c.name] ?? '内容检查'}：{userMessage(c.detail)}
                       </p>
                     ))}
                     <strong>语义判断</strong>
                     {verification.semantic.map((c) => (
                       <p key={c.name} data-status={c.status}>
-                        {checkStatus[c.status]} · {checkLabel[c.name] ?? c.name}：{c.detail}
+                        {checkStatus[c.status]} · {checkLabel[c.name] ?? '内容检查'}：{userMessage(c.detail)}
                         {c.evidenceIds.length ? `（${c.evidenceIds.join('、')}）` : ''}
                       </p>
                     ))}
                   </div>
                 )}
-                {run.status !== 'completed' && (
+                {run.status === 'paused' && (
                   <>
                     <Button variant="secondary" disabled={busy || !selected.length} onClick={verify}>
                       检查所选补丁
@@ -402,7 +421,7 @@ export function HarnessPanel({ projectId, chapter, selection, prepare, onChanged
                     </Field>
                     <div className="harness-actions">
                       <Button disabled={busy || !selected.length} onClick={() => adopt(selected)}>
-                        采纳所选
+                        一键写入正文（所选）
                       </Button>
                       <Button
                         variant="secondary"
@@ -497,7 +516,7 @@ export function HarnessPanel({ projectId, chapter, selection, prepare, onChanged
                   <summary>
                     {step.tool} · {step.observation.status} · {step.observation.costs.latencyMs}ms
                   </summary>
-                  <pre>{JSON.stringify(step.observation.error ?? step.observation.output, null, 2)}</pre>
+                  <pre>{step.observation.error ? userMessage(step.observation.error.message) : JSON.stringify(step.observation.output, null, 2)}</pre>
                 </details>
               ))}
             </details>

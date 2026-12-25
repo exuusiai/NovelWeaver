@@ -6,7 +6,7 @@ export const ROUTER_VERSION = 'rules.1.0.0'
 export const hashPlan = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 export function resolveTask(raw: unknown, capabilities: Record<string, boolean> = {}): TaskResolution {
   const i = taskInputSchema.parse(raw)
-  const goal = i.goal ?? i.prompt ?? ''
+  const goal = i.goal?.trim() ? i.goal : i.prompt ?? ''
   const rules: string[] = [],
     missing: string[] = []
   let operation = i.operation
@@ -131,11 +131,15 @@ export function resolveTask(raw: unknown, capabilities: Record<string, boolean> 
       knowledgeView: i.knowledgeView ? 'user' : 'profile_default',
     },
   }
+  // Interactive requests include the whole draft/guide and a second model
+  // call to verify the generated text. Keep explicit task budgets authoritative.
+  const interactive = Boolean(i.task) || ['outline', 'chapter_outline', 'plot', 'setting'].includes(operation)
+  const maxOutputTokens = i.budget?.maxOutputTokens ?? profile.outputTokens
   const segmentCount =
     profileId === 'draft.continuation' && length
       ? Math.min(
           8,
-          Math.max(1, Math.ceil(length.value / (i.budget?.maxOutputTokens ?? profile.outputTokens))),
+          Math.max(1, Math.ceil(length.value / maxOutputTokens)),
         )
       : 1
   const plan = {
@@ -153,10 +157,10 @@ export function resolveTask(raw: unknown, capabilities: Record<string, boolean> 
     evaluationSpecVersion: '1.0.0',
     budget: {
       maxCalls: i.budget?.maxCalls ?? 24,
-      maxTokens: i.budget?.maxTokens ?? 40000,
-      timeoutMs: i.budget?.timeoutMs ?? 30000,
-      maxRetries: i.budget?.maxRetries ?? 1,
-      maxOutputTokens: i.budget?.maxOutputTokens ?? profile.outputTokens,
+      maxTokens: i.budget?.maxTokens ?? 200000,
+      timeoutMs: i.budget?.timeoutMs ?? 120000,
+      maxRetries: i.budget?.maxRetries ?? (interactive ? 0 : 1),
+      maxOutputTokens,
       contextTokens: i.budget?.contextTokens ?? profile.contextTokens,
     },
     segmentCount,

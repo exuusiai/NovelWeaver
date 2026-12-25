@@ -21,6 +21,10 @@ tasksRouter.post('/api/tasks/runs', (req, res) => {
   void taskExecutor.resume(run.id).catch((error) => console.error('Task execution failed', error))
   res.status(202).json(run)
 })
+tasksRouter.post('/api/tasks/runs/:id/cancel', (req, res) => {
+  const run = getRun(req.params.id)
+  res.json(run.status === 'running' || run.stopReason === 'created' ? taskExecutor.control(run.id, 'cancel') : run)
+})
 tasksRouter.get('/api/tasks/runs/:id', (req, res) => res.json(getRun(String(req.params.id))))
 tasksRouter.get('/api/tasks/runs/:id/observe', (req, res) =>
   res.json(taskExecutor.observe(String(req.params.id))),

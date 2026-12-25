@@ -1,3 +1,4 @@
+import { buildGenreContract, validateGenreAlignment } from '../genre-guard.ts'
 import { z } from 'zod'
 import { db, sql } from '../db.ts'
 import { packContext, selectSettings } from '../context-selection.ts'
@@ -176,6 +177,21 @@ const pendingChecks = ['goal_repair', 'fact_preservation', 'unsupported_addition
 export function createRegistry(adapters: Adapters = defaultAdapters()) {
   const registry = new ToolRegistry()
   const register: ToolRegistry['register'] = (spec) => registry.register(spec)
+  register({
+    name: 'genre.check',
+    version: '1.0.0',
+    source: 'server/genre-guard.ts',
+    effect: 'read',
+    input: z.object({ contentText: z.string().min(1).max(200000), scope: z.enum(['full', 'scene', 'bootstrap', 'world', 'beats']).optional() }),
+    output: z.object({ passed: z.boolean(), issues: z.array(z.string()), repairInstructions: z.string() }),
+    execute(input, { run }) {
+      const project = sql.get<{ format_type: string; genre: string; premise: string }>(
+        'SELECT format_type, genre, premise FROM projects WHERE id=?', run.projectId)
+      if (!project) throw new ToolError('NOT_FOUND', '项目不存在。')
+      const contract = buildGenreContract(project.format_type, project.genre, project.premise)
+      return { output: validateGenreAlignment(input.contentText, contract, input.scope) }
+    },
+  })
   register({
     name: 'task.define',
     version: '1.0.0',

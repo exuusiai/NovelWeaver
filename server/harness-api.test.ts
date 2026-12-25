@@ -47,6 +47,10 @@ describe('Harness HTTP 与共享历史恢复', () => {
       run = (await call('GET', `/api/harness/runs/${id}`)).data
     }
     expect(run.stopReason).toBe('needs_check')
+    const genre = await call('POST', `/api/harness/runs/${id}/call`, {
+      tool: 'genre.check', input: { contentText: '午夜列车的规则怪谈' },
+    })
+    expect(genre.data).toMatchObject({ status: 'ok', output: { passed: false } })
     const replacement = f.chapters[0].content.replace('非常非常', '很')
     const proposal = await call('POST', `/api/harness/runs/${id}/call`, {
       tool: 'revision.propose',

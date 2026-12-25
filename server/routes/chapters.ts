@@ -1,3 +1,7 @@
+import { storedFormats } from '../../shared/formats.ts'
+import { createNumberedChapter, type BeatOutline } from '../beat-chapters.ts'
+import { commitSceneResult } from '../super-agent/writer-reader.ts'
+import { readerSchema } from '../super-agent/reader-schema.ts'
 import { Router } from 'express'
 import { z } from 'zod'
 import { db, sql } from '../db.ts'
@@ -5,7 +9,7 @@ import { chapterContentFingerprint } from '../importer.ts'
 import { getModelStatus, summarizeWithModel } from '../ai.ts'
 import { precheckChapter } from '../review.ts'
 import {
-  asyncRoute, bindChapterToVolume, chapterSelect, contentHash, ensureDefaultVolume, normalizeChapterPositions, reorderPositionsByVolume, rebuildChapterMemory,
+  asyncRoute, disconnectSignal, bindChapterToVolume, chapterSelect, contentHash, ensureDefaultVolume, normalizeChapterPositions, reorderPositionsByVolume, rebuildChapterMemory,
   removeChapterWithMemory, requireProject, saveChapterHistory,
 } from './helpers.ts'
 
@@ -13,6 +17,12 @@ export const chaptersRouter = Router()
 
 chaptersRouter.get('/api/projects/:projectId/chapters', (req, res) => {
   requireProject(req.params.projectId)
+  if (req.query.view === 'outline') {
+    const rows = sql.all<{ content: string }>(`SELECT c.id,c.title,c.position,c.summary,c.updated_at,c.revision,c.content,c.target_words,b.volume_id,
+      COALESCE(o.content,'') detailed_outline FROM chapters c LEFT JOIN chapter_volume_bindings b ON b.chapter_id=c.id
+      LEFT JOIN chapter_outlines o ON o.chapter_id=c.id WHERE c.project_id=? ORDER BY c.position`, req.params.projectId)
+    return res.json(rows.map(({ content, ...chapter }) => ({ ...chapter, word_count: content.replace(/\s/g, '').length })))
+  }
   res.json(sql.all(`${chapterSelect('WHERE c.project_id = ?')} ORDER BY c.position`, req.params.projectId))
 })
 
@@ -38,7 +48,9 @@ chaptersRouter.post('/api/projects/:projectId/volumes', (req, res) => {
 chaptersRouter.patch('/api/volumes/:volumeId', (req, res) => {
   const current = sql.get<Record<string, unknown>>('SELECT * FROM volumes WHERE id=?', req.params.volumeId)
   if (!current) return res.status(404).json({ error: '卷不存在。' })
-  const body = z.object({ title: z.string().min(1).optional(), summary: z.string().optional(), orderIndex: z.number().int().nonnegative().optional() }).parse(req.body)
+  const body = z.object({ title: z.string().min(1).optional(), summary: z.string().optional(), orderIndex: z.number().int().nonnegative().optional(), expectedUpdatedAt: z.string().optional() }).parse(req.body)
+  if (body.expectedUpdatedAt && body.expectedUpdatedAt !== current.updated_at)
+    return res.status(409).json({ error: '分卷已修改，请刷新后重试。' })
   sql.run('UPDATE volumes SET title=?, summary=?, order_index=?, updated_at=? WHERE id=?', body.title ?? current.title, body.summary ?? current.summary, body.orderIndex ?? current.order_index, sql.now(), req.params.volumeId)
   res.json(sql.get('SELECT * FROM volumes WHERE id=?', req.params.volumeId))
 })
@@ -51,13 +63,40 @@ chaptersRouter.delete('/api/volumes/:volumeId', (req, res) => {
   db.transaction(() => {
     sql.all<{ chapter_id: string }>('SELECT chapter_id FROM chapter_volume_bindings WHERE volume_id=? ORDER BY order_index', req.params.volumeId).forEach((row) => bindChapterToVolume(current.project_id, row.chapter_id, fallback.id))
     sql.run('DELETE FROM volumes WHERE id=?', req.params.volumeId)
+    reorderPositionsByVolume(current.project_id)
   })()
   res.status(204).end()
 })
 
 chaptersRouter.post('/api/projects/:projectId/chapters', (req, res) => {
-  requireProject(req.params.projectId)
-  const body = z.object({ title: z.string().min(1), content: z.string().default(''), summary: z.string().default(''), pov: z.string().default(''), targetWords: z.number().int().positive().default(3000), afterChapterId: z.string().nullable().optional() }).parse(req.body)
+  const projectId = req.params.projectId
+  const project = requireProject(projectId)
+  // A candidate and its new destination must succeed together, including beat reassignment.
+  if (req.body?.adopt) {
+    const input = z.object({
+      sourceId: z.string(), baseRevision: z.number().int(), number: z.number().int().positive(),
+      beatId: z.string().optional(), prose: z.string().regex(/\S/), formatType: z.enum(storedFormats),
+      readerState: readerSchema.nullish(),
+    }).parse(req.body.adopt)
+    const id = db.transaction(() => {
+      const conflict = () => Object.assign(new Error('章节、体裁或节拍已变化，请刷新后重试。'), { status: 409 })
+      if (project.format_type !== input.formatType ||
+        !sql.get('SELECT 1 FROM chapters WHERE id=? AND project_id=? AND revision=?', input.sourceId, projectId, input.baseRevision)) throw conflict()
+      const beat = input.beatId ? sql.get<BeatOutline>(
+        'SELECT title,goal,conflict,turn FROM story_beats WHERE id=? AND project_id=? AND chapter_id=?',
+        input.beatId, projectId, input.sourceId) : undefined
+      if (input.beatId && !beat) throw conflict()
+      const volume = sql.get<{ id: string }>('SELECT id FROM volumes WHERE project_id=? ORDER BY order_index DESC LIMIT 1', projectId)
+      const { chapterId, volumeId } = createNumberedChapter(projectId, input.formatType, beat, sql.now(),
+        { number: input.number, volumeId: volume?.id })
+      if (beat) sql.run('UPDATE story_beats SET chapter_id=?,volume_id=? WHERE id=?', chapterId, volumeId, input.beatId)
+      commitSceneResult({ projectId, chapterId, formatType: input.formatType, beatId: input.beatId,
+        prose: input.prose, readerState: input.readerState })
+      return chapterId
+    })()
+    return res.status(201).json(sql.get(chapterSelect('WHERE c.id=?'), id))
+  }
+  const body = z.object({ title: z.string().min(1), content: z.string().default(''), summary: z.string().default(''), pov: z.string().default(''), targetWords: z.number().int().positive().default(3000), detailedOutline: z.string().optional(), afterChapterId: z.string().nullable().optional() }).parse(req.body)
   const after = body.afterChapterId ? sql.get<{ position: number; project_id: string }>('SELECT position, project_id FROM chapters WHERE id = ?', body.afterChapterId) : undefined
   if (after && after.project_id !== req.params.projectId) return res.status(400).json({ error: '插入位置不属于当前项目。' })
   const position = after ? after.position + 1 : (sql.get<{ max: number }>('SELECT COALESCE(MAX(position), -1) max FROM chapters WHERE project_id = ?', req.params.projectId)?.max ?? -1) + 1
@@ -67,8 +106,17 @@ chaptersRouter.post('/api/projects/:projectId/chapters', (req, res) => {
     sql.run(`INSERT INTO chapters (id, project_id, title, content, position, status, summary, pov, target_words, created_at, updated_at, content_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, chapterId, req.params.projectId, body.title,
       body.content, position, 'draft', body.summary, body.pov, body.targetWords, stamp, stamp, contentHash(body.content))
     sql.run('INSERT INTO chapter_marks (chapter_id, project_id, bookmarked, importance, note, updated_at) VALUES (?, ?, ?, ?, ?, ?)', chapterId, req.params.projectId, 0, 'normal', '', stamp)
-    const afterBinding = body.afterChapterId ? sql.get<{ volume_id: string }>('SELECT volume_id FROM chapter_volume_bindings WHERE chapter_id=?', body.afterChapterId) : undefined
-    bindChapterToVolume(req.params.projectId, chapterId, afterBinding?.volume_id)
+    if (body.detailedOutline) {
+      saveChapterHistory({ id: chapterId, project_id: req.params.projectId, title: body.title, content: body.content, summary: body.summary })
+      sql.run('INSERT INTO chapter_outlines (project_id,chapter_id,content,status,created_at,updated_at) VALUES (?,?,?,?,?,?)',
+        req.params.projectId, chapterId, body.detailedOutline, 'active', stamp, stamp)
+    }
+    const afterBinding = body.afterChapterId ? sql.get<{ volume_id: string; order_index: number }>('SELECT volume_id, order_index FROM chapter_volume_bindings WHERE chapter_id=?', body.afterChapterId) : undefined
+    if (afterBinding) {
+      sql.run('UPDATE chapter_volume_bindings SET order_index=order_index+1 WHERE volume_id=? AND order_index>?', afterBinding.volume_id, afterBinding.order_index)
+      sql.run('INSERT INTO chapter_volume_bindings VALUES (?,?,?)', chapterId, afterBinding.volume_id, afterBinding.order_index + 1)
+    } else bindChapterToVolume(req.params.projectId, chapterId)
+    reorderPositionsByVolume(req.params.projectId)
     if (chapterContentFingerprint(body.content)) {
       rebuildChapterMemory(req.params.projectId, chapterId, body.title, body.content, body.summary)
       sql.run('UPDATE projects SET updated_at=? WHERE id=?', stamp, req.params.projectId)
@@ -113,6 +161,8 @@ chaptersRouter.patch('/api/chapters/:chapterId', (req, res) => {
       sql.run('UPDATE chapters SET analyzed_hash = ? WHERE id = ?', '', req.params.chapterId)
       rebuildChapterMemory(String(current.project_id), req.params.chapterId, String(body.title ?? current.title), String(body.content), String(nextSummary))
     }
+    if (!contentChanged && (body.title !== undefined || body.summary !== undefined))
+      rebuildChapterMemory(String(current.project_id), req.params.chapterId, String(body.title ?? current.title), String(current.content), String(nextSummary))
     if (positionChanged) normalizeChapterPositions(String(current.project_id))
     sql.run('UPDATE projects SET updated_at=? WHERE id=?', sql.now(), current.project_id)
   })()
@@ -152,14 +202,18 @@ chaptersRouter.post('/api/chapters/:chapterId/history/:historyId/restore', (req,
 })
 
 chaptersRouter.patch('/api/chapters/:chapterId/outline', (req, res) => {
-  const chapter = sql.get<{ project_id: string }>('SELECT project_id FROM chapters WHERE id=?', req.params.chapterId)
+  const chapter = sql.get<{ id: string; project_id: string; title: string; content: string; summary: string }>(
+    'SELECT id,project_id,title,content,summary FROM chapters WHERE id=?', req.params.chapterId)
   if (!chapter) return res.status(404).json({ error: '章节不存在。' })
   const body = z.object({ content: z.string(), status: z.enum(['candidate', 'active', 'archived']).optional() }).parse(req.body)
-  const current = sql.get<{ source_outline_id: string | null; created_at: string }>('SELECT source_outline_id, created_at FROM chapter_outlines WHERE chapter_id=?', req.params.chapterId)
+  const current = sql.get<{ content: string }>('SELECT content FROM chapter_outlines WHERE chapter_id=?', chapter.id)
   const stamp = sql.now()
-  sql.run(`INSERT INTO chapter_outlines VALUES (?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(chapter_id) DO UPDATE SET content=excluded.content, status=excluded.status, updated_at=excluded.updated_at`,
-  req.params.chapterId, chapter.project_id, current?.source_outline_id ?? null, body.content, body.status ?? 'active', current?.created_at ?? stamp, stamp)
+  db.transaction(() => {
+    if (body.content !== (current?.content ?? '')) saveChapterHistory(chapter)
+    sql.run(`INSERT INTO chapter_outlines VALUES (?, ?, NULL, ?, ?, ?, ?)
+      ON CONFLICT(chapter_id) DO UPDATE SET content=excluded.content, status=excluded.status, updated_at=excluded.updated_at`,
+    chapter.id, chapter.project_id, body.content, body.status ?? 'active', stamp, stamp)
+  })()
   res.json(sql.get(chapterSelect('WHERE c.id=?'), req.params.chapterId))
 })
 
@@ -209,11 +263,15 @@ chaptersRouter.post('/api/chapters/:chapterId/summary/rewrite', asyncRoute(async
   const current = sql.get<{ id: string; project_id: string; title: string; content: string; summary: string; revision: number }>(
     'SELECT id, project_id, title, content, summary, revision FROM chapters WHERE id = ?', req.params.chapterId)
   if (!current) return res.status(404).json({ error: '章节不存在。' })
+  if (req.body?.baseRevision !== undefined && req.body.baseRevision !== current.revision)
+    return res.status(409).json({ error: '章节已修改，请刷新后重新生成摘要。' })
   if (current.content.replace(/\s/g, '').length < 40) return res.status(400).json({ error: '正文太短，先写一些内容再生成摘要。' })
   if (!getModelStatus().configured) {
     throw Object.assign(new Error('章节摘要重写需要模型 API；配置后可用。本地规则模式不会用截断冒充摘要。'), { status: 409, code: 'MODEL_REQUIRED' })
   }
-  const summary = await summarizeWithModel(current.title, current.content)
+  const signal = disconnectSignal(res)
+  const summary = await summarizeWithModel(current.title, current.content, signal)
+  signal.throwIfAborted()
   if (sql.get<{revision:number}>('SELECT revision FROM chapters WHERE id=?',current.id)?.revision!==current.revision) return res.status(409).json({error:'摘要生成期间正文已变化，请重新生成。',code:'VERSION_CONFLICT'})
   const stamp = sql.now()
   db.transaction(() => {

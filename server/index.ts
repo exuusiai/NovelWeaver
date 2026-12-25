@@ -1,4 +1,5 @@
 import express from 'express'
+import { z } from 'zod'
 import path from 'node:path'
 import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -12,6 +13,7 @@ import { ingestRouter } from './routes/ingest.ts'
 import { generateRouter } from './routes/generate.ts'
 import { harnessRouter } from './routes/harness.ts'
 import { tasksRouter } from './routes/tasks.ts'
+import { v2Router } from './routes/v2.ts'
 import { statsRouter } from './routes/stats.ts'
 import { recoverInterruptedJobs } from './routes/analysis-service.ts'
 import { startEmbeddingSweeper } from './embeddings.ts'
@@ -32,6 +34,8 @@ app.use(generateRouter)
 app.use(statsRouter)
 app.use(harnessRouter)
 app.use(tasksRouter)
+app.use(v2Router)
+app.use('/api', (_req, res) => res.status(404).json({ error: '请求的接口不存在。' }))
 
 recoverInterruptedJobs()
 startBackupScheduler()
@@ -44,7 +48,8 @@ if (fs.existsSync(dist)) {
 }
 
 app.use((error: Error & { status?: number; issues?: unknown }, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-  console.error(error)
+  if (error instanceof z.ZodError) return res.status(400).json({ error: error.message, details: error.issues })
+  if (error.name === 'TimeoutError') return res.status(504).json({ error: '模型请求超时，请重试。' })
   res.status(error.status || 500).json({ error: error.message || '服务器发生未知错误。', details: error.issues })
 })
 

@@ -1,18 +1,84 @@
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { reportError } from '../api'
 import { Loader2, X } from 'lucide-react'
-import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode, TextareaHTMLAttributes } from 'react'
+import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode, ComponentPropsWithRef } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
+// React ignores returned promises. Keep repeat clicks out while a mutation
+// is pending, and surface failures even for small modal and icon actions.
+function ActionButton({ onClick, disabled, ...props }: ButtonHTMLAttributes<HTMLButtonElement>) {
+  const [busy, setBusy] = useState(false)
+  return <button {...props} disabled={disabled || busy} aria-busy={busy || undefined} onClick={async event => {
+    try {
+      const result: unknown = onClick?.(event)
+      if (result instanceof Promise) {
+        setBusy(true)
+        await result
+      }
+    } catch (error) { reportError(error) }
+    finally { setBusy(false) }
+  }} />
+}
+
 export function Button({ className = '', variant = 'primary', ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'primary' | 'secondary' | 'ghost' | 'danger' }) {
-  return <button className={`button button-${variant} ${className}`} {...props} />
+  return <ActionButton className={`button button-${variant} ${className}`} {...props} />
+}
+
+export const tooltip = (label: string) => ({ 'aria-label': label, title: label, 'data-tooltip': label })
+
+// One fixed overlay outside scrolling panes also works for third-party graph controls.
+export function ControlTooltip() {
+  useEffect(() => {
+    const tip = document.createElement('div')
+    tip.className = 'control-tooltip'
+    tip.setAttribute('role', 'tooltip')
+    tip.hidden = true
+    document.body.append(tip)
+    let current: HTMLElement | null = null
+    const hide = () => { tip.hidden = true; current = null }
+    const show = (event: Event) => {
+      const target = event.target
+      if (!(target instanceof Element)) return
+      const el = target.closest<HTMLElement>('[data-tooltip],button[title],a[title]')
+      const text = el?.dataset.tooltip || el?.title
+      if (!el || !text || (event.type === 'focusin' && !el.matches(':focus-visible'))) return
+      if (el === current) return
+      current = el
+      tip.textContent = text
+      tip.hidden = false
+      const rect = el.getBoundingClientRect()
+      const side = el.closest('.sidebar') && rect.right + tip.offsetWidth + 16 < innerWidth
+      const x = side ? rect.right + 8 : rect.left + (rect.width - tip.offsetWidth) / 2
+      const y = side ? rect.top + (rect.height - tip.offsetHeight) / 2
+        : rect.bottom + tip.offsetHeight + 16 <= innerHeight ? rect.bottom + 8 : rect.top - tip.offsetHeight - 8
+      tip.style.left = Math.max(8, Math.min(x, innerWidth - tip.offsetWidth - 8)) + 'px'
+      tip.style.top = Math.max(8, Math.min(y, innerHeight - tip.offsetHeight - 8)) + 'px'
+    }
+    const leave = (event: MouseEvent | FocusEvent) => {
+      if (!(event.relatedTarget instanceof Node && current?.contains(event.relatedTarget))) hide()
+    }
+    const controller = new AbortController()
+    const options = { signal: controller.signal, capture: true }
+    document.addEventListener('pointerover', show, options)
+    document.addEventListener('focusin', show, options)
+    document.addEventListener('pointerout', leave, options)
+    document.addEventListener('focusout', leave, options)
+    document.addEventListener('pointerdown', hide, options)
+    document.addEventListener('keydown', e => { if (e.key === 'Escape') hide() }, options)
+    window.addEventListener('scroll', hide, options)
+    window.addEventListener('resize', hide, options)
+    return () => { controller.abort(); tip.remove() }
+  }, [])
+  return null
 }
 
 export function IconButton({ label, children, className = '', ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { label: string; children: ReactNode }) {
-  return <button className={`icon-button ${className}`} title={label} aria-label={label} {...props}>{children}</button>
+  return <ActionButton className={`icon-button ${className}`} {...tooltip(label)} {...props}>{children}</ActionButton>
 }
 
 export function Input(props: InputHTMLAttributes<HTMLInputElement>) { return <input className={`input ${props.className || ''}`} {...props} /> }
-export function Textarea(props: TextareaHTMLAttributes<HTMLTextAreaElement>) { return <textarea className={`textarea ${props.className || ''}`} {...props} /> }
+export function Textarea(props: ComponentPropsWithRef<'textarea'>) { return <textarea className={`textarea ${props.className || ''}`} {...props} /> }
 
 export function Field({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
   return <label className="field"><span>{label}</span>{children}{hint && <small>{hint}</small>}</label>
@@ -27,9 +93,33 @@ export function EmptyState({ icon, title, text, action }: { icon: ReactNode; tit
 }
 
 export function Modal({ title, children, onClose, footer }: { title: string; children: ReactNode; onClose: () => void; footer?: ReactNode }) {
-  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.currentTarget === event.target) onClose() }}>
-    <section className="modal" role="dialog" aria-modal="true"><header><h2>{title}</h2><IconButton label="关闭" onClick={onClose}><X size={18} /></IconButton></header><div className="modal-body">{children}</div>{footer && <footer>{footer}</footer>}</section>
-  </div>
+  const dialog = useRef<HTMLDialogElement>(null)
+  const label = useId()
+  const [error, setError] = useState('')
+  useLayoutEffect(() => {
+    const el = dialog.current!
+    el.showModal()
+    const show = (event: Event) => {
+      if (el.contains(document.activeElement)) setError((event as CustomEvent<string>).detail)
+    }
+    window.addEventListener('novelweaver:error', show)
+    return () => {
+      window.removeEventListener('novelweaver:error', show)
+      el.close()
+    }
+  }, [])
+  return <dialog className="modal" ref={dialog} aria-labelledby={label}
+    onCancel={e => { e.preventDefault(); onClose() }}
+    onClick={event => {
+      if (event.target !== event.currentTarget) return
+      const rect = event.currentTarget.getBoundingClientRect()
+      if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) onClose()
+    }}>
+    <header><h1 id={label}>{title}</h1><IconButton label="关闭" onClick={onClose}><X size={18} /></IconButton></header>
+    <div className="modal-body">{children}</div>
+    {error && <div className="form-error" role="alert">{error}<Button variant="ghost" onClick={() => setError('')}>知道了</Button></div>}
+    {footer && <footer>{footer}</footer>}
+  </dialog>
 }
 
 export function LoadingState({ label = '正在处理' }: { label?: string }) {

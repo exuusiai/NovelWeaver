@@ -1,3 +1,8 @@
+import { GameScriptDocumentSchema, ScreenplayDocumentSchema, isScriptFormat } from '../format-renderers.ts'
+import { gameScriptIssues } from '../../shared/game-script.ts'
+import { chapterSecrets, leakedClauses, matchesProseRevision } from '../prose.ts'
+import { screenplayIssues } from '../../shared/screenplay.ts'
+import { getFormatProfile } from '../formats.ts'
 import { z } from 'zod'
 import { sql } from '../db.ts'
 import { estimateTokens } from '../memory.ts'
@@ -19,7 +24,7 @@ import { getTaskProfile } from './profiles.ts'
 export function artifactContract(kind: string) {
   const schema = artifactSchema.options.find((option) => option.shape.kind.safeParse(kind).success)
   if (!schema) throw new ToolError('INVALID_INPUT', '产物类型不支持。')
-  return z.toJSONSchema(schema)
+  return z.toJSONSchema(schema.extend({ kind: z.literal(kind) }))
 }
 export function taskOfRun(run: Run) {
   if (!run.adaptation) throw new ToolError('NEEDS_CHECK', '需要先解析任务。')
@@ -59,34 +64,38 @@ export function registerTaskTools(registry: ToolRegistry, adapters: Adapters) {
         excluded: [],
         diagnostics: [],
       }
+      const range = task.chapterId && (task.operation === 'draft' || task.operation === 'review') ? task.range : undefined
+      const excerpt = range && task.chapterId ? chapterEvidence(run.projectId, task.chapterId, range.start, range.end) : undefined
+      if (excerpt && typeof run.request.chapterContent === 'string' && excerpt.text !== run.request.chapterContent)
+        throw new ToolError('VERSION_CONFLICT', '选区已变化，请重新选择正文。')
       if (
         plan.contextPolicy !== 'source' &&
         (plan.contextPolicy !== 'minimal' || task.continuityDepth === 'chapter') &&
         !(task.operation === 'draft' && task.continuityDepth === 'independent')
       )
-        selection = await selectSettings(run.projectId, task.goal, task.knowledgeView)
+        selection = await selectSettings(run.projectId, excerpt ? task.goal + '\n' + excerpt.text : task.goal, task.knowledgeView)
       if (plan.contextPolicy === 'minimal')
         selection.items = selection.items.filter((item) =>
           ['project', 'entity', 'fact', 'relation'].includes(item.kind),
         )
       const chapter = task.chapterId
-        ? sql.get<{ content: string; revision: number }>(
-            'SELECT content,revision FROM chapters WHERE id=? AND project_id=?',
+        ? sql.get<{ content: string; revision: number; prose_revision: number | null }>(
+            'SELECT content,revision,prose_revision FROM chapters WHERE id=? AND project_id=?',
             task.chapterId,
             run.projectId,
           )
         : undefined
       if (task.chapterId && !chapter) throw new ToolError('NOT_FOUND', '源章节不存在。')
-      if (chapter && task.baseRevision !== chapter.revision)
+      if (chapter && task.baseRevision !== chapter.revision &&
+          !(task.artifactType === 'draft' && task.baseRevision && matchesProseRevision(chapter, task.baseRevision)))
         throw new ToolError('VERSION_CONFLICT', '任务源稿已改变。')
-      const source =
-        typeof run.request.chapterContent === 'string' ? run.request.chapterContent : (chapter?.content ?? '')
+      const source = excerpt?.text ??
+        (typeof run.request.chapterContent === 'string' ? run.request.chapterContent : (chapter?.content ?? ''))
       // Exact source is mandatory for extraction/review; no silent truncation of source or constraints.
-      if (source && plan.contextPolicy !== 'minimal') {
-        const ev =
-          source === chapter?.content && task.chapterId
-            ? chapterEvidence(run.projectId, task.chapterId, 0, source.length)
-            : recordEvidence(run.projectId, 'input', run.id, source, 'author_input_snapshot')
+      if (source && (excerpt || plan.contextPolicy !== 'minimal')) {
+        const ev = excerpt ?? (source === chapter?.content && task.chapterId
+          ? chapterEvidence(run.projectId, task.chapterId, 0, source.length)
+          : recordEvidence(run.projectId, 'input', run.id, source, 'author_input_snapshot'))
         selection.evidence.push(ev)
         selection.items.push({
           id: ev.id,
@@ -160,11 +169,16 @@ export function registerTaskTools(registry: ToolRegistry, adapters: Adapters) {
         estimateTokens(
           JSON.stringify({
             task,
-            outputSchema: artifactContract(task.artifactType),
+            ...writingContract(run, task.artifactType),
           }),
         ) + 256
+      // The checker receives the generated artifact alongside the original context.
+      // Reserve room for it before adding optional background material.
+      const reserve = plan.evaluationSpec.length
+        ? Math.min(plan.budget.maxOutputTokens, Math.floor(Math.max(0, plan.budget.contextTokens - overhead) / 2))
+        : 0
       const capacity = Math.min(
-        plan.budget.contextTokens - overhead,
+        plan.budget.contextTokens - overhead - reserve,
         run.budget.maxTokens -
           run.costs.inputTokens -
           run.costs.outputTokens -
@@ -295,6 +309,7 @@ export function registerTaskTools(registry: ToolRegistry, adapters: Adapters) {
     input: z.object({}),
     output: z.object({
       candidateId: z.string(),
+      hints: z.array(z.string()),
       program: z.array(checkSchema),
       semantic: z.array(checkSchema),
       status: z.enum(['pass', 'fail', 'pending']),
@@ -303,8 +318,9 @@ export function registerTaskTools(registry: ToolRegistry, adapters: Adapters) {
       estimateTokens(
         JSON.stringify({
           task: taskOfRun(run),
-          artifact: run.state.artifact,
-          context: run.state.context,
+          artifact: (run.state.artifact as { artifact?: Artifact } | undefined)?.artifact,
+          context: contextOf(run).text,
+          criteria: run.adaptation!.plan.evaluationSpec,
         }),
       ) + 256,
     async execute(_i, options) {
@@ -338,30 +354,28 @@ export function registerTaskTools(registry: ToolRegistry, adapters: Adapters) {
           '逐字保留与语义保持分开',
         ),
       ]
-      if (task.chapterId)
-        program.push(
-          check(
-            'source_revision',
-            sql.get<{ revision: number }>(
-              'SELECT revision FROM chapters WHERE id=? AND project_id=?',
-              task.chapterId,
-              run.projectId,
-            )?.revision === task.baseRevision,
-            '检查源稿版本',
-          ),
-        )
+      const hints: string[] = []
+      if (artifact.kind === 'draft') {
+        const format = projectFormat(run)
+        if (format === 'screenplay') hints.push(...screenplayIssues(artifact.text))
+        if (format === 'game_script') hints.push(...gameScriptIssues(artifact.text))
+        const leaks = leakedClauses(artifact.text, chapterSecrets(run.projectId, task.chapterId))
+        program.push(check('secret_leak', !leaks.length, '正文不得提前揭示节拍中的秘密'))
+      }
+      if (task.chapterId) {
+        const source = sql.get<{ revision: number; prose_revision: number | null }>(
+          'SELECT revision,prose_revision FROM chapters WHERE id=? AND project_id=?', task.chapterId, run.projectId)
+        const current = source && task.baseRevision !== undefined && (artifact.kind === 'draft'
+          ? matchesProseRevision(source, task.baseRevision) : source.revision === task.baseRevision)
+        program.push(check('source_revision', Boolean(current), '检查源稿版本'))
+      }
       if (task.targetLength && ['draft', 'continue'].includes(task.operation)) {
         const size =
           task.targetLength.unit === 'tokens'
             ? estimateTokens(artifact.text)
             : Array.from(artifact.text).length
-        program.push(
-          check(
-            'target_length',
-            size >= task.targetLength.value * 0.7 && size <= task.targetLength.value * 1.3,
-            '目标长度 70%–130%，明确单位',
-          ),
-        )
+        if (size < task.targetLength.value * 0.7 || size > task.targetLength.value * 1.3)
+          hints.push(`正文长度与目标相差较大，当前 ${size}，目标 ${task.targetLength.value}。`)
       }
       const ids = [
         ...artifact.evidenceIds,
@@ -374,7 +388,10 @@ export function registerTaskTools(registry: ToolRegistry, adapters: Adapters) {
       const known = new Set(ctx.evidence.map((e) => e.id))
       let valid = ids.every((id) => known.has(id))
       try {
-        ctx.evidence.forEach((evidence) => readEvidence(run.projectId, evidence.id))
+        // Creative drafts may use no citations. Validate the IDs they actually
+        // claim, without imposing freshness checks on unrelated retrieval hits.
+        for (const evidence of ctx.evidence)
+          if (artifact.kind !== 'draft' || ids.includes(evidence.id)) readEvidence(run.projectId, evidence.id)
       } catch {
         valid = false
       }
@@ -431,10 +448,17 @@ export function registerTaskTools(registry: ToolRegistry, adapters: Adapters) {
               evidenceIds: [],
             }
       })
-      const checks = [...program, ...semantic]
+      const checks = [...program, ...semantic.filter(c => {
+        // Keep explicit constraints and source checks binding. Editorial feedback
+        // (including missing citations in fiction) belongs alongside the draft.
+        if (artifact.kind !== 'draft' || !result || c.name.startsWith('constraint:')) return true
+        if (c.status !== 'pass') hints.push(c.detail)
+        return false
+      })]
       return {
         output: {
           candidateId: candidate.candidateId,
+          hints: [...new Set(hints)],
           program,
           semantic,
           status: checks.some((c) => c.status === 'fail')
@@ -495,6 +519,30 @@ export function registerTaskTools(registry: ToolRegistry, adapters: Adapters) {
     },
   })
 }
+function projectFormat(run: Run) {
+  return sql.get<{ format_type: string }>('SELECT format_type FROM projects WHERE id=?', run.projectId)?.format_type
+}
+
+function writingContract(run: Run, kind: string) {
+  if (kind !== 'draft') return { outputSchema: artifactContract(kind) }
+  const format = projectFormat(run)
+  // A dialogue fragment must stay a fragment, even inside a structured script.
+  if (taskOfRun(run).targetScope === 'selection') return {
+    writerDirectives: ['只改写本次源稿，保留原有分行与体裁，不补全整场或整个任务。',
+      ...chapterSecrets(run.projectId, taskOfRun(run).chapterId).map(secret => '不可直接透露的秘密：' + secret)],
+    outputSchema: artifactContract(kind),
+  }
+  return {
+    scriptFormat: isScriptFormat(format) ? format : undefined,
+    writerDirectives: [
+      ...getFormatProfile(format).writerDirectives,
+      ...chapterSecrets(run.projectId, taskOfRun(run).chapterId).map(secret => '不可直接透露的秘密：' + secret),
+    ],
+    outputSchema: format === 'screenplay' ? z.toJSONSchema(ScreenplayDocumentSchema)
+      : format === 'game_script' ? z.toJSONSchema(GameScriptDocumentSchema) : artifactContract(kind),
+  }
+}
+
 function artifactInput(run: Run) {
   const task = taskOfRun(run),
     plan = run.adaptation!.plan
@@ -506,7 +554,7 @@ function artifactInput(run: Run) {
     previous: parts.map((p) => p.text).join('\n\n'),
     segment: parts.length + 1,
     segments: plan.segmentCount,
-    outputSchema: artifactContract(task.artifactType),
+    ...writingContract(run, task.artifactType),
     diagnostics: {
       rules: run.state['review.rules'],
       impact: run.state['impact.analyze'],

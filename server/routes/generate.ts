@@ -1,7 +1,7 @@
 import { Router } from 'express'
 import { z } from 'zod'
 import { generate, generateStream } from '../ai.ts'
-import { asyncRoute, requireProject } from './helpers.ts'
+import { asyncRoute, disconnectSignal, requireProject } from './helpers.ts'
 import { taskInputSchema } from '../tasks/contracts.ts'
 import { previewTaskContext } from '../tasks/service.ts'
 
@@ -18,7 +18,7 @@ generateRouter.post('/api/ai/context', asyncRoute(async (req, res) => {
 generateRouter.post('/api/ai/generate', asyncRoute(async (req, res) => {
   const body = generateRequestSchema.parse(req.body)
   requireProject(body.projectId)
-  res.json(await generate(body))
+  res.json(await generate(body, disconnectSignal(res)))
 }))
 
 generateRouter.post('/api/ai/generate/stream', asyncRoute(async (req, res) => {
@@ -29,7 +29,7 @@ generateRouter.post('/api/ai/generate/stream', asyncRoute(async (req, res) => {
   res.setHeader('X-Accel-Buffering', 'no')
   res.flushHeaders()
   try {
-    for await (const event of generateStream(body)) {
+    for await (const event of generateStream(body, disconnectSignal(res))) {
       res.write(`data: ${JSON.stringify(event)}\n\n`)
     }
   } catch (error) {

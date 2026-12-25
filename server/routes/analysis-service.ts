@@ -7,7 +7,7 @@ import { contentHash, analysisModelRequired, decodeRow } from './helpers.ts'
 
 export function updateAnalysisJob(jobId: string, values: { status?: string; stage?: string; progress?: number; message?: string; error?: string; result?: unknown }) {
   const current = sql.get<Record<string, unknown>>('SELECT * FROM analysis_jobs WHERE id = ?', jobId)
-  if (!current) return
+  if (!current || current.status === 'canceled') return
   sql.run(`UPDATE analysis_jobs SET status=?, stage=?, progress=?, message=?, error=?, result=?, updated_at=? WHERE id=?`,
     values.status ?? current.status, values.stage ?? current.stage, values.progress ?? current.progress,
     values.message ?? current.message, values.error ?? current.error, values.result ? JSON.stringify(values.result) : current.result,
@@ -52,6 +52,7 @@ export async function analyzeProjectData(projectId: string, replaceCandidates = 
   if (jobId) updateAnalysisJob(jobId, { status: 'running', stage: 'preparing', progress: 5, message: '正在读取章节并建立分析快照' })
   const allChapters = sql.all<{ id: string; title: string; content: string }>('SELECT id, title, content FROM chapters WHERE project_id = ? AND LENGTH(TRIM(content)) > 0 ORDER BY position', projectId)
   const chapters = onlyChapterIds?.length ? allChapters.filter((chapter) => onlyChapterIds.includes(chapter.id)) : allChapters
+  if (!chapters.length) throw Object.assign(new Error('没有可分析的章节正文。'), { status: 400 })
   // 快照：分析开始时的稿件修订与每章内容 hash。写回前双重校验——修订号变了
   // （替换导入）或章节正文在分析期间被改，旧结果都不允许写回。
   const revisionAtStart = sql.get<{ r: number }>('SELECT import_revision r FROM projects WHERE id=?', projectId)?.r ?? 0
@@ -99,14 +100,14 @@ export async function analyzeProjectData(projectId: string, replaceCandidates = 
   const normalized = (value: string) => value.trim().toLowerCase()
   const degraded = result.failures.length + changedChapterIds.length > 0
   const transaction = db.transaction(() => {
-    candidateIds.forEach(({ id }) => {
+    if (!degraded) candidateIds.forEach(({ id }) => {
       const memoryIds = sql.all<{ id: string }>('SELECT id FROM memory_chunks WHERE source_type = ? AND source_id = ?', 'entity', id)
       memoryIds.forEach((memory) => sql.run('DELETE FROM memory_fts WHERE id = ?', memory.id))
       sql.run('DELETE FROM memory_chunks WHERE source_type = ? AND source_id = ?', 'entity', id)
       sql.run('DELETE FROM relations WHERE from_entity_id = ? OR to_entity_id = ?', id, id)
       sql.run('DELETE FROM entities WHERE id = ?', id)
     })
-    if (replaceCandidates) {
+    if (replaceCandidates && !degraded) {
       sql.run("DELETE FROM events WHERE project_id = ? AND status = 'candidate'", projectId)
       sql.run("DELETE FROM plotlines WHERE project_id = ? AND status = 'candidate'", projectId)
       sql.run("DELETE FROM story_facts WHERE project_id = ? AND canon_status = 'candidate'", projectId)
@@ -184,7 +185,7 @@ export async function analyzeProjectData(projectId: string, replaceCandidates = 
     sql.run('UPDATE projects SET updated_at=? WHERE id=?', stamp, projectId)
   })
   transaction()
-  if (jobId) updateAnalysisJob(jobId, { status: result.failures.length ? 'partial' : 'completed', stage: 'completed', progress: 100, message: degraded ? `分析完成，但 ${changedChapterIds.length} 个章节在分析期间被修改，已跳过写入；${result.failures.length} 个批次需要重试` : '分析完成', result: { entities: result.entities.length, events: result.events.length, plotlines: result.plotlines.length, relations: result.relations.length, ambiguousIdentities, batches: result.batches, failures: result.failures, changedChapterIds } })
+  if (jobId) updateAnalysisJob(jobId, { status: degraded ? 'partial' : 'completed', stage: 'completed', progress: 100, message: degraded ? `分析完成，但 ${changedChapterIds.length} 个章节在分析期间被修改，已跳过写入；${result.failures.length} 个批次需要重试` : '分析完成', result: { entities: result.entities.length, events: result.events.length, plotlines: result.plotlines.length, relations: result.relations.length, ambiguousIdentities, batches: result.batches, failures: result.failures, changedChapterIds } })
   return result
 }
 
@@ -196,8 +197,12 @@ export function startAnalysisJob(jobId: string, onlyChapterIds?: string[]) {
   if (!job) return
   activeAnalysisJobs.add(jobId)
   setImmediate(() => {
+    const status = sql.get<{ status: string }>('SELECT status FROM analysis_jobs WHERE id=?', jobId)?.status
+    if (!status || ['paused', 'canceled'].includes(status)) { activeAnalysisJobs.delete(jobId); return }
     const task = job.replace_candidates === -1 ? runSecondPassJob(jobId, job.project_id) : analyzeProjectData(job.project_id, Boolean(job.replace_candidates) && !onlyChapterIds?.length, jobId, onlyChapterIds)
-    void task.catch(() => undefined).finally(() => activeAnalysisJobs.delete(jobId))
+    void task.catch(error => updateAnalysisJob(jobId, {
+      status: 'failed', stage: 'failed', progress: 100, message: '分析失败，请检查配置后重试。', error: (error as Error).message,
+    })).finally(() => activeAnalysisJobs.delete(jobId))
   })
 }
 
@@ -205,7 +210,9 @@ async function runSecondPassJob(jobId: string, projectId: string) {
   try {
     updateAnalysisJob(jobId, { status: 'running', stage: 'second-pass', progress: 10, message: '正在独立复核实体与事件' })
     const chapters = sql.all<{ id: string; title: string; content: string }>('SELECT id, title, content FROM chapters WHERE project_id = ? AND LENGTH(TRIM(content)) > 0 ORDER BY position', projectId)
+    if (!chapters.length) throw new Error('没有可复核的章节正文。')
     const second = await analyzeManuscript(chapters, { continueOnError: true, shouldPause: () => sql.get<{ status: string }>('SELECT status FROM analysis_jobs WHERE id = ?', jobId)?.status === 'paused', onProgress: ({ completed, total }) => updateAnalysisJob(jobId, { progress: 10 + Math.round(completed / total * 75), message: `复核进度 ${completed}/${total}` }) })
+    if (sql.get<{ status: string }>('SELECT status FROM analysis_jobs WHERE id=?', jobId)?.status === 'canceled') return
     const primaryEntities = sql.all<{ name: string; type: string }>('SELECT name, type FROM entities WHERE project_id = ?', projectId)
     const primaryEvents = sql.all<{ title: string }>('SELECT title FROM events WHERE project_id = ?', projectId)
     const entityKeys = new Set(primaryEntities.map((item) => `${item.type}:${item.name.toLowerCase()}`)); const eventKeys = new Set(primaryEvents.map((item) => item.title.toLowerCase()))
@@ -226,11 +233,12 @@ export function createAnalysisJob(projectId: string, options: { status?: string;
   const jobId = sql.id(); const stamp = sql.now()
   sql.run(`INSERT INTO analysis_jobs (id, project_id, status, stage, progress, message, error, replace_candidates, result, created_at, updated_at, import_revision)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, jobId, projectId, options.status ?? 'queued', options.stage ?? 'queued', 0,
-    options.message ?? '等待开始', options.error ?? '', options.replaceCandidates ? 1 : 0, '{}', stamp, stamp, revision)
+    options.message ?? '等待开始', options.error ?? '', options.stage === 'second-pass' ? -1 : options.replaceCandidates ? 1 : 0, '{}', stamp, stamp, revision)
   return jobId
 }
 
 // Restart recovery: jobs interrupted by a process restart become resumable.
 export function recoverInterruptedJobs() {
+  sql.run("UPDATE analysis_jobs SET status='failed',stage='failed' WHERE status IN ('queued','paused') AND error!=''")
   sql.run("UPDATE analysis_jobs SET status='paused', stage='recovered', message='服务重启后已暂停，可继续运行', updated_at=? WHERE status IN ('queued','running')", sql.now())
 }

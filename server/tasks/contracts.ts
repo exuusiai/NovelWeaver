@@ -18,8 +18,8 @@ export const taskInputSchema = z.object({
   projectId: z.string().min(1),
   operation: operationSchema.optional(),
   task: z.enum(['chat', 'outline', 'chapter_outline', 'prose', 'setting', 'plot', 'analysis']).optional(),
-  goal: z.string().max(8000).optional(),
-  prompt: z.string().max(8000).optional(),
+  goal: z.string().max(40000).optional(),
+  prompt: z.string().max(40000).optional(),
   chapterId: z.string().optional(),
   baseRevision: z.number().int().positive().optional(),
   range: z
@@ -29,7 +29,7 @@ export const taskInputSchema = z.object({
     })
     .optional(),
   chapterContent: z.string().max(200000).optional(),
-  chapterOutline: z.string().max(30000).optional(),
+  chapterOutline: z.string().max(40000).optional(),
   storyScale: z.enum(['short', 'medium', 'long', 'unspecified']).default('unspecified'),
   narrativeStructure: z
     .enum(['single', 'ensemble', 'episodic', 'relay', 'open', 'unspecified'])
@@ -154,10 +154,11 @@ export interface TaskResolution {
   }
   capabilitySnapshot: Record<string, boolean>
 }
-const citedText = { text: z.string().min(1), evidenceIds: z.array(z.string()) }
+const citedText = { text: z.string().regex(/\S/), evidenceIds: z.array(z.string()) }
 export const artifactSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('draft'), text: citedText.text, evidenceIds: citedText.evidenceIds.default([]) }),
   z.object({
-    kind: z.enum(['outline', 'chapter_outline', 'setting', 'plot', 'draft', 'answer', 'analysis']),
+    kind: z.enum(['outline', 'chapter_outline', 'setting', 'plot', 'answer', 'analysis']),
     ...citedText,
   }),
   z.object({

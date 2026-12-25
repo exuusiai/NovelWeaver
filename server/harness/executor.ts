@@ -1,3 +1,5 @@
+import { writingBeat } from '../prose.ts'
+import { chapterGoal } from '../../shared/prose.ts'
 import { z } from 'zod'
 import { sql } from '../db.ts'
 import { estimateTokens } from '../memory.ts'
@@ -20,7 +22,7 @@ export const runRequest = z.object({
   projectId: z.string(),
   chapterId: z.string(),
   baseRevision: z.number().int().positive(),
-  goal: z.string().min(1).max(8000),
+  goal: z.string().min(1).max(40000),
   range: z.object({
     start: z.number().int().nonnegative(),
     end: z.number().int().positive(),
@@ -38,17 +40,17 @@ export const runRequest = z.object({
   budget: z
     .object({
       maxCalls: z.number().int().min(1).max(100).default(24),
-      maxTokens: z.number().int().min(1).max(200000).default(40000),
-      timeoutMs: z.number().int().min(1).max(120000).default(30000),
+      maxTokens: z.number().int().min(1).max(200000).default(200000),
+      timeoutMs: z.number().int().min(1).max(120000).default(120000),
       maxRetries: z.number().int().min(0).max(3).default(1),
-      maxOutputTokens: z.number().int().min(1).max(16000).default(3000),
+      maxOutputTokens: z.number().int().min(1).max(16000).default(12000),
     })
     .default({
       maxCalls: 24,
-      maxTokens: 40000,
-      timeoutMs: 30000,
+      maxTokens: 200000,
+      timeoutMs: 120000,
       maxRetries: 1,
-      maxOutputTokens: 3000,
+      maxOutputTokens: 12000,
     }),
   seed: z.number().int().default(1),
   constraints: taskInputSchema.shape.constraints.optional(),
@@ -118,15 +120,18 @@ export class Executor {
   ) {}
   private prepare(input: unknown) {
     const adaptive = typeof input === 'object' && input !== null && ('operation' in input || 'task' in input)
-    const incoming = adaptive ? taskInputSchema.parse(input) : runRequest.parse(input)
+    const task = adaptive ? taskInputSchema.parse(input) : undefined
+    const incoming = task ?? runRequest.parse(input)
     const chapter = incoming.chapterId
       ? sql.get<{
+          title: string
+          summary: string
           content: string
           revision: number
           pov: string
           story_tick: number | null
         }>(
-          'SELECT content,revision,pov,story_tick FROM chapters WHERE id=? AND project_id=?',
+          'SELECT title,summary,content,revision,pov,story_tick FROM chapters WHERE id=? AND project_id=?',
           incoming.chapterId,
           incoming.projectId,
         )
@@ -143,6 +148,14 @@ export class Executor {
       )
     )
       throw new ToolError('NOT_FOUND', '视角身份不存在或不属于当前项目。')
+    if (task && chapter && task.chapterId &&
+        (task.operation === 'continue' || task.operation === 'draft' || task.task === 'prose') &&
+        !task.goal?.trim() && !task.prompt?.trim()) {
+      const beat = writingBeat(task.projectId, task.chapterId)
+      const outline = task.chapterOutline?.trim() || sql.get<{ content: string }>(
+        'SELECT content FROM chapter_outlines WHERE chapter_id=?', task.chapterId)?.content
+      task.goal = chapterGoal({ ...chapter, detailed_outline: outline }, beat).slice(0, 40000)
+    }
     const adaptation = adaptive
       ? resolveTask(
           {
@@ -275,7 +288,8 @@ export class Executor {
             'memory.scope',
             'dependency.link',
           ].includes(name)
-        if (!run.adaptation.plan.toolAllowlist.includes(name) && !allowedAuthorWrite)
+        const authorGenreCheck = actor === 'author' && name === 'genre.check' && spec.effect === 'read'
+        if (!run.adaptation.plan.toolAllowlist.includes(name) && !allowedAuthorWrite && !authorGenreCheck)
           throw new ToolError('INVALID_INPUT', '工具不在本次任务许可中。')
         if (
           actor === 'policy' &&
@@ -388,6 +402,10 @@ export class Executor {
               run,
               actor,
               signal: controller.signal,
+              // A user-specified generation ceiling remains binding on transport retries.
+              retryLimit: (run.request.budget as { maxOutputTokens?: number } | undefined)?.maxOutputTokens
+                ?? Math.max(0, run.budget.maxTokens - run.costs.inputTokens - run.costs.outputTokens
+                  - run.budget.maxOutputTokens - inputTokens),
               maxOutputTokens: Math.min(
                 run.budget.maxOutputTokens,
                 run.budget.maxTokens - run.costs.inputTokens - run.costs.outputTokens,

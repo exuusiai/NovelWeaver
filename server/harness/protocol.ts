@@ -165,6 +165,7 @@ export interface ToolContext {
   run: Run
   signal: AbortSignal
   maxOutputTokens: number
+  retryLimit?: number
   random: () => number
 }
 export interface ToolSpec<I = unknown, O = unknown> {

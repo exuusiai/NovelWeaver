@@ -1,10 +1,75 @@
+import type { FormatType } from '../shared/formats.ts'
+export type { FormatType, LongFormat } from '../shared/formats.ts'
+
+export interface FormatProfile {
+  id: FormatType
+  label: string
+  shortLabel: string
+  tagline: string
+  hierarchyLabels: { group: string; unit: string; beat: string }
+  defaultTargetWords: number
+  editorStyle: 'prose' | 'fountain' | 'script_cards'
+  writerDirectives: string[]
+  readerFocus: string[]
+  ruleChecks: string[]
+  beatTypes: Array<{ id: string; label: string }>
+  placeholderPrompt: string
+}
+
+export interface StoryBeat {
+  id: string
+  project_id: string
+  plotline_id: string | null
+  chapter_id: string | null
+  volume_id: string | null
+  title: string
+  beat_type: string
+  order_index: number
+  story_tick: number | null
+  status: 'planned' | 'drafting' | 'verified' | 'done' | 'conflict'
+  goal: string
+  conflict: string
+  turn: string
+  pov_entity_id: string
+  participants: string
+  location: string
+  can_write: string
+  secret_constraints: string
+  target_reader_effect: string
+  foreshadowing_actions: string
+  format_meta: string
+  created_at: string
+  updated_at: string
+}
+
+export interface ForeshadowingV2 {
+  id: string
+  project_id: string
+  title: string
+  setup_chapter_id: string | null
+  payoff_chapter_id: string | null
+  status: string
+  notes: string
+  stage: string
+  author_truth: string
+  target_reader_effect: string
+  actual_reader_salience: string
+  misdirection_plan: string
+  evidence_refs: string
+  payoff_prerequisites: string
+  last_mentioned_position: number
+}
+
 export interface Project {
   id: string
   name: string
   genre: string
   premise: string
+  format_type?: FormatType
   status: string
   word_goal: number
+  planned_parts?: number | null
+  units_per_part?: number | null
   imported: number
   created_at: string
   updated_at: string
@@ -78,6 +143,7 @@ export interface ProjectStats {
 }
 
 export interface Volume {
+  updated_at: string
   id: string
   project_id: string
   title: string
@@ -232,7 +298,9 @@ export interface StoryFact {
 }
 
 export interface GenerationResult {
+  verification?: { hints?: string[] } | null
   executionStatus?: 'candidate' | 'pending'
+  message?: string
   generationId?: string
   output: string
   model: string
@@ -248,7 +316,8 @@ export interface GenerationResult {
 export interface AnalysisJob {
   id: string
   project_id: string
-  status: 'queued' | 'running' | 'paused' | 'partial' | 'completed' | 'failed'
+  replace_candidates: number
+  status: 'queued' | 'running' | 'paused' | 'canceled' | 'partial' | 'completed' | 'failed'
   stage: string
   progress: number
   message: string

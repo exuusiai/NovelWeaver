@@ -22,7 +22,7 @@ export function precheckChapter(chapterId: string): PrecheckIssue[] {
   if (!chapter.summary) issues.push({ category: 'structure', severity: 'medium', title: '本章缺少摘要', description: '摘要会进入后续章节的检索与上下文，缺失会降低跨章连续性。' })
   const length = chapter.content.replace(/\s/g, '').length
   if (length > 0 && length < 180) issues.push({ category: 'structure', severity: 'low', title: '正文较短', description: '可能是未完成草稿；生成前建议先确认本章目标。' })
-  if (chapter.status === 'planned' && !sql.get('SELECT id FROM chapter_outlines WHERE chapter_id = ?', chapterId)) {
+  if (chapter.status === 'planned' && !sql.get('SELECT chapter_id FROM chapter_outlines WHERE chapter_id = ? AND LENGTH(TRIM(content)) > 0', chapterId)) {
     issues.push({ category: 'structure', severity: 'low', title: '规划章还没有细纲', description: '可以先在写作台让 Agent 生成章节细纲，再进入正文。' })
   }
   const events = sql.all<{ id: string; title: string; story_time: string; participants: string }>('SELECT id, title, story_time, participants FROM events WHERE chapter_id = ?', chapterId)
@@ -126,7 +126,7 @@ export function runReview(projectId: string) {
   // 指纹：同指纹的 ignored/resolved 项代表作者已做过决定——不重复提醒；
   // 证据集合变化（新事件/新冲突）会产生新指纹，重新提醒。
   const fingerprintOf = (issue: { category: string; groupKey?: string; evidence: string[]; title: string }) => {
-    if (issue.groupKey) return `${issue.category}|${issue.groupKey}`
+    if (issue.groupKey) return `${issue.category}|${issue.groupKey}|${[...issue.evidence].sort().join(',')}`
     const subject = (issue.title.match(/[《“"]([^《》”"]+)/)?.[1] || issue.title).replace(/\s+/g, '')
     const evidenceKey = [...issue.evidence].sort().join(',')
     return `${issue.category}|${subject}|${evidenceKey.slice(0, 120)}`
@@ -146,7 +146,7 @@ export function runReview(projectId: string) {
       ...group[0],
       title: `${group[0].title.split('：')[0].replace(/[《“][^》”]*[》”]/, '×N').trim()} 等 ${group.length} 项`,
       description: `${group[0].description}\n\n同类条目 ${group.length} 条，样例：${samples}${group.length > 5 ? '……' : ''}。\n【聚合模式】这一类是批量性的机械缺口，建议在对应模块统一处理，而不是逐条裁决。`,
-      evidence: group.flatMap((issue) => issue.evidence).slice(0, 40),
+      evidence: group.flatMap((issue) => issue.evidence),
       groupKey: key,
     })
   }
@@ -181,7 +181,7 @@ const auditSchema = z.object({
   })).default([]),
 })
 
-export async function selfAuditReviews(projectId: string) {
+export async function selfAuditReviews(projectId: string, signal?: AbortSignal) {
   const open = sql.all<{ id: string; category: string; severity: string; title: string; description: string; evidence: string }>(
     "SELECT id, category, severity, title, description, evidence FROM reviews WHERE project_id = ? AND status = 'open' AND ai_suggestion = '' ORDER BY CASE severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, created_at LIMIT 24", projectId)
   if (!open.length) return { audited: 0, remaining: 0 }
@@ -205,16 +205,19 @@ rationale 用一句话说明依据；action 写"作者只需做什么"（如"在
   const prompt = `项目待处理审查项如下：\n${digest}\n\n返回 {"verdicts":[{"id":"对应id","verdict":"auto_resolve|suggest_ignore|needs_human","rationale":"一句依据","action":"作者只需做什么"}]}`
   let parsed: z.infer<typeof auditSchema>
   try {
-    parsed = auditSchema.parse(parseModelJson(await structuredCompletion(system, prompt)))
+    parsed = auditSchema.parse(parseModelJson(await structuredCompletion(system, prompt, { signal })))
   } catch (error) {
     throw Object.assign(new Error(`AI 预审失败：${(error as Error).message}`), { status: 502 })
   }
+  signal?.throwIfAborted()
   let audited = 0
   for (const verdict of parsed.verdicts) {
     if (!open.some((issue) => issue.id === verdict.id)) continue
-    sql.run("UPDATE reviews SET ai_suggestion = ? WHERE id = ?", JSON.stringify({ verdict: verdict.verdict, rationale: verdict.rationale, action: verdict.action }), verdict.id)
-    audited += 1
+    const issue = open.find(row => row.id === verdict.id)!
+    const decision = issue.category.startsWith('fact-') ? 'needs_human' : verdict.verdict
+    audited += sql.run("UPDATE reviews SET ai_suggestion = ? WHERE id = ? AND status='open' AND ai_suggestion=''", JSON.stringify({ verdict: decision, rationale: verdict.rationale, action: verdict.action }), verdict.id).changes
   }
   const remaining = sql.get<{ n: number }>("SELECT COUNT(*) n FROM reviews WHERE project_id = ? AND status = 'open' AND ai_suggestion = ''", projectId)?.n ?? 0
+  if (!audited && remaining) throw Object.assign(new Error('模型未返回匹配审查项的有效建议，请重试。'), { status: 502 })
   return { audited, remaining }
 }

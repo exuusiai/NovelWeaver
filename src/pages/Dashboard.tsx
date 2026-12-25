@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { ArrowRight, BookOpen, Boxes, Download, FileUp, GitBranch, Lightbulb, ListChecks, ListRestart, Loader2, Plus, RefreshCw, Scissors, ShieldAlert, Sparkles, Trash2 } from 'lucide-react'
-import { api, patch, post, upload } from '../api'
+import { api, download, patch, post, upload } from '../api'
 import { useProject } from '../project-context'
 import type { Chapter, ImportPreviewChapter, Project, ProjectStats } from '../types'
-import { Badge, Button, Input, Modal, Textarea } from '../components/ui'
+import { Badge, Button, IconButton, Input, Modal, Textarea } from '../components/ui'
 
 export function Dashboard() {
   const { projectId, reloadProjects } = useProject()
@@ -27,7 +27,7 @@ export function Dashboard() {
       const [projectRow, chapterRows, statsRow] = await Promise.all([
         api<Project>(`/api/projects/${projectId}`),
         api<Chapter[]>(`/api/projects/${projectId}/chapters`),
-        api<ProjectStats>(`/api/projects/${projectId}/stats`).catch(() => null),
+        api<ProjectStats>(`/api/projects/${projectId}/stats`).catch(error => { setNotice(error.message); return null }),
       ])
       setProject(projectRow); setChapters(chapterRows); setStats(statsRow)
     } catch (caught) {
@@ -42,7 +42,7 @@ export function Dashboard() {
     setImporting(true); setNotice('正在解析文稿并准备章节边界预览…')
     try {
       const result = await upload<{ id: string; filename: string; chapters: ImportPreviewChapter[]; diagnostics: { warnings: string[] } }>(`/api/projects/${projectId}/import/preview`, file)
-      setPreview(result); setNotice(`已识别 ${result.chapters.length} 个章节。请在预览中确认标题与边界后再导入。`)
+      setSplitCursors({}); setPreview(result); setNotice(`已识别 ${result.chapters.length} 个章节。请在预览中确认标题与边界后再导入。`)
     } catch (caught) { setNotice((caught as Error).message); replaceRef.current = false } finally { setImporting(false); if (fileRef.current) fileRef.current.value = '' }
   }
   const commitPreview = async () => {
@@ -50,15 +50,15 @@ export function Dashboard() {
     setImporting(true); setNotice('正在写入确认后的章节，并创建后台分析任务…')
     try {
       await patch(`/api/projects/${projectId}/import/previews/${preview.id}`, { chapters: preview.chapters })
-      const result = await post<{ chapters: number; analysisJobId: string }>(`/api/projects/${projectId}/import/previews/${preview.id}/commit`, { replace: replaceRef.current })
-      setPreview(null); setNotice(`已导入 ${result.chapters} 个章节；分析任务已进入后台，可在“分析中心”查看、暂停或重试。`); replaceRef.current = false
+      const result = await post<{ chapters: number; analysisJobId: string; analysisQueued: boolean }>(`/api/projects/${projectId}/import/previews/${preview.id}/commit`, { replace: replaceRef.current })
+      setPreview(null); setNotice(`已导入 ${result.chapters} 个章节；${result.analysisQueued ? '分析任务已进入后台，可在分析中心查看。' : '配置模型后可到分析中心重试。'}`); replaceRef.current = false
       await Promise.all([load(), reloadProjects()])
     } catch (caught) { setNotice((caught as Error).message) } finally { setImporting(false) }
   }
   const updatePreviewChapter = (index: number, values: Partial<ImportPreviewChapter>) => { if (preview) setPreview({ ...preview, chapters: preview.chapters.map((chapter, itemIndex) => itemIndex === index ? { ...chapter, ...values } : chapter) }) }
-  const removePreviewChapter = (index: number) => { if (preview) setPreview({ ...preview, chapters: preview.chapters.filter((_, itemIndex) => itemIndex !== index).map((chapter, position) => ({ ...chapter, position })) }) }
-  const mergePreviewChapter = (index: number) => { if (!preview || index === 0) return; const next = [...preview.chapters]; next[index - 1] = { ...next[index - 1], content: `${next[index - 1].content}\n\n${next[index].content}` }; next.splice(index, 1); setPreview({ ...preview, chapters: next.map((chapter, position) => ({ ...chapter, position })) }) }
-  const splitPreviewChapter = (index: number) => { if (!preview) return; const chapter = preview.chapters[index]; const cursor = splitCursors[index] || Math.floor(chapter.content.length / 2); if (cursor <= 0 || cursor >= chapter.content.length) return; const next = [...preview.chapters]; next.splice(index, 1, { ...chapter, content: chapter.content.slice(0, cursor).trim() }, { ...chapter, title: `${chapter.title}（续）`, content: chapter.content.slice(cursor).trim() }); setPreview({ ...preview, chapters: next.map((item, position) => ({ ...item, position })) }) }
+  const removePreviewChapter = (index: number) => { setSplitCursors({}); if (preview) setPreview({ ...preview, chapters: preview.chapters.filter((_, itemIndex) => itemIndex !== index).map((chapter, position) => ({ ...chapter, position })) }) }
+  const mergePreviewChapter = (index: number) => { if (!preview || index === 0) return; setSplitCursors({}); const next = [...preview.chapters]; next[index - 1] = { ...next[index - 1], content: `${next[index - 1].content}\n\n${next[index].content}` }; next.splice(index, 1); setPreview({ ...preview, chapters: next.map((chapter, position) => ({ ...chapter, position })) }) }
+  const splitPreviewChapter = (index: number) => { if (!preview) return; const chapter = preview.chapters[index]; const cursor = splitCursors[index] ?? Math.floor(chapter.content.length / 2); if (!chapter.content.slice(0, cursor).trim() || !chapter.content.slice(cursor).trim()) { setNotice('请在正文中间选择拆分位置。'); return }; setSplitCursors({}); const next = [...preview.chapters]; next.splice(index, 1, { ...chapter, content: chapter.content.slice(0, cursor).trim() }, { ...chapter, title: `${chapter.title}（续）`, content: chapter.content.slice(cursor).trim() }); setPreview({ ...preview, chapters: next.map((item, position) => ({ ...item, position })) }) }
   const deduplicate = async () => {
     setCleaning(true); setNotice('正在检查已导入章节的空白与重复正文…')
     try {
@@ -70,7 +70,7 @@ export function Dashboard() {
 
   const metrics = project?.metrics
   const progress = metrics ? Math.min(Math.round(metrics.characters / Math.max(project.word_goal, 1) * 100), 100) : 0
-  const downloadManuscript = (format: string) => { window.location.href = `/api/projects/${projectId}/export/manuscript?format=${format}` }
+  const downloadManuscript = (format: string) => download(`/api/projects/${projectId}/export/manuscript?format=${format}`)
   if (loadError) return <div className="dashboard-page"><div className="notice-bar"><Lightbulb size={17} /><span>{loadError}</span></div><section className="surface import-zone"><div><h3>重试读取</h3><p>如果反复失败，请检查服务是否在运行；数据文件仍在原位置。</p></div><Button onClick={load}><RefreshCw size={15} /> 重试</Button></section></div>
   return <div className="dashboard-page">
     <section className="project-brief">
@@ -113,8 +113,8 @@ export function Dashboard() {
 
     <section className="surface import-zone"><div className="import-icon"><FileUp size={24} /></div><div><h3>导入与文稿分析</h3><p>先预览并调整章节边界，再写入项目；确认后分析任务会在后台运行。</p></div><input ref={fileRef} type="file" accept=".txt,.md,.markdown,.docx,.epub,.pdf" hidden onChange={(event) => previewFile(event.target.files?.[0])} /><Button variant="secondary" onClick={deduplicate} disabled={cleaning || importing}>{cleaning ? <Loader2 className="spin" size={15} /> : <ListRestart size={15} />} {cleaning ? '检查中…' : '清理重复章节'}</Button><Button variant="secondary" onClick={() => navigate('/analysis')}><RefreshCw size={15} /> 分析中心</Button>{project?.imported ? <Button variant="secondary" onClick={() => { replaceRef.current = true; fileRef.current?.click() }} disabled={importing || cleaning}>替换导入</Button> : null}<Button variant="secondary" onClick={() => { replaceRef.current = false; fileRef.current?.click() }} disabled={importing || cleaning}>{importing ? '正在解析…' : '追加文稿'}</Button></section>
 
-    <section className="surface import-zone export-zone"><div className="import-icon"><Download size={24} /></div><div><h3>导出稿件</h3><p>按卷与章节顺序导出正文；JSON 备份包含全部设定、剧情与记忆数据。</p></div><Button variant="secondary" onClick={() => downloadManuscript('txt')}>TXT</Button><Button variant="secondary" onClick={() => downloadManuscript('md')}>Markdown</Button><Button variant="secondary" onClick={() => downloadManuscript('docx')}>Word（DOCX）</Button><Button variant="secondary" onClick={() => downloadManuscript('epub')}>EPUB</Button><Button variant="secondary" onClick={() => { window.location.href = `/api/projects/${projectId}/export` }}>JSON 备份</Button></section>
-    {preview && <Modal title={`导入预览 · ${preview.filename}`} onClose={() => { setPreview(null); replaceRef.current = false }} footer={<><span className="preview-total">{preview.chapters.length} 章 · {preview.chapters.reduce((sum, chapter) => sum + chapter.content.length, 0).toLocaleString()} 字符{replaceRef.current ? ` · 替换模式：现有 ${chapters.filter((row) => row.status === 'imported').length} 个导入章节将被移除，未变化的章节会自动保留` : ''}</span><Button variant="ghost" onClick={() => { setPreview(null); replaceRef.current = false }}>取消</Button><Button onClick={commitPreview} disabled={importing || !preview.chapters.length}>{importing ? <Loader2 className="spin" size={15} /> : <FileUp size={15} />} 确认导入</Button></>}><div className="import-preview-list">{preview.diagnostics.warnings.length > 0 && <p className="preview-warning">{preview.diagnostics.warnings.join('')}</p>}{preview.chapters.map((chapter, index) => <article key={`${index}-${chapter.position}`}><header><span>{String(index + 1).padStart(2, '0')}</span><Input value={chapter.title} onChange={(event) => updatePreviewChapter(index, { title: event.target.value })} /><div>{index > 0 && <Button variant="ghost" title="并入上一章" onClick={() => mergePreviewChapter(index)}>合并</Button>}<Button variant="ghost" title="在光标处拆分" onClick={() => splitPreviewChapter(index)}><Scissors size={14} /></Button><Button variant="ghost" title="移除此章" onClick={() => removePreviewChapter(index)}><Trash2 size={14} /></Button></div></header><Textarea rows={6} value={chapter.content} onSelect={(event) => setSplitCursors({ ...splitCursors, [index]: event.currentTarget.selectionStart })} onChange={(event) => updatePreviewChapter(index, { content: event.target.value })} /></article>)}</div></Modal>}
+    <section className="surface import-zone export-zone"><div className="import-icon"><Download size={24} /></div><div><h3>导出稿件</h3><p>按卷与章节顺序导出正文；JSON 备份包含全部设定、剧情与记忆数据。</p></div><Button variant="secondary" onClick={() => downloadManuscript('txt')}>TXT</Button><Button variant="secondary" onClick={() => downloadManuscript('md')}>Markdown</Button><Button variant="secondary" onClick={() => downloadManuscript('docx')}>Word（DOCX）</Button><Button variant="secondary" onClick={() => downloadManuscript('epub')}>EPUB</Button><Button variant="secondary" onClick={() => download(`/api/projects/${projectId}/export`)}>JSON 备份</Button></section>
+    {preview && <Modal title={`导入预览 · ${preview.filename}`} onClose={() => { if (!importing) { setPreview(null); replaceRef.current = false } }} footer={<><span className="preview-total">{preview.chapters.length} 章 · {preview.chapters.reduce((sum, chapter) => sum + chapter.content.length, 0).toLocaleString()} 字符{replaceRef.current ? ` · 替换模式：现有 ${chapters.filter((row) => row.status === 'imported').length} 个导入章节及其历史将被替换` : ''}</span><Button variant="ghost" onClick={() => { if (!importing) { setPreview(null); replaceRef.current = false } }}>取消</Button><Button onClick={commitPreview} disabled={importing || !preview.chapters.length || preview.chapters.some(row => !row.title.trim())}>{importing ? <Loader2 className="spin" size={15} /> : <FileUp size={15} />} 确认导入</Button></>}><div className="import-preview-list">{notice && <p role="status">{notice}</p>}{preview.diagnostics.warnings.length > 0 && <p className="preview-warning">{preview.diagnostics.warnings.join('')}</p>}{preview.chapters.map((chapter, index) => <article key={`${index}-${chapter.position}`}><header><span>{String(index + 1).padStart(2, '0')}</span><Input value={chapter.title} onChange={(event) => updatePreviewChapter(index, { title: event.target.value })} /><div>{index > 0 && <Button variant="ghost" title="并入上一章" onClick={() => mergePreviewChapter(index)}>合并</Button>}<IconButton label="在光标处拆分" onClick={() => splitPreviewChapter(index)}><Scissors size={14} /></IconButton><IconButton label="移除此章" onClick={() => removePreviewChapter(index)}><Trash2 size={14} /></IconButton></div></header><Textarea rows={6} value={chapter.content} onSelect={(event) => setSplitCursors({ ...splitCursors, [index]: event.currentTarget.selectionStart })} onChange={(event) => updatePreviewChapter(index, { content: event.target.value })} /></article>)}</div></Modal>}
   </div>
 }
 

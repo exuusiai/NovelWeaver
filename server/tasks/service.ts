@@ -20,6 +20,8 @@ export async function previewTaskContext(input: TaskInput) {
     }
   }
   const result = await taskExecutor.call(run.id, 'task.context', {}, 'system')
+  if (result.status === 'error') throw Object.assign(new Error(result.error?.message || '生成依据加载失败。'), { status: 422 })
+  if (result.status === 'pending') throw Object.assign(new Error('原文超出上下文预算或缺少必要证据，请缩小范围后重试。'), { status: 422 })
   const output = result.output as { report?: unknown; evidence?: unknown[] } | undefined
   return {
     adaptation: run.adaptation,
@@ -31,9 +33,14 @@ export async function previewTaskContext(input: TaskInput) {
     citations: output?.evidence ?? [],
   }
 }
-export async function runGenerationTask(input: TaskInput) {
+export async function runGenerationTask(input: TaskInput, signal?: AbortSignal) {
   const created = taskExecutor.create({ ...input, operation: input.operation })
-  await taskExecutor.resume(created.id)
+  const cancel = () => taskExecutor.control(created.id, 'cancel')
+  signal?.throwIfAborted()
+  signal?.addEventListener('abort', cancel, { once: true })
+  try { await taskExecutor.resume(created.id) }
+  finally { signal?.removeEventListener('abort', cancel) }
+  signal?.throwIfAborted()
   const run = getRun(created.id)
   const candidate = run.state.artifact as { candidateId?: string; artifact?: Artifact } | undefined
   const context = run.state.context as
@@ -51,7 +58,20 @@ export async function runGenerationTask(input: TaskInput) {
     | undefined
   const output = candidate?.artifact
     ? candidate.artifact.text || JSON.stringify(candidate.artifact, null, 2)
-    : `本地任务状态：${run.stopReason}。${run.stopReason === 'needs_input' ? '请补充明确的操作目的或来源范围。' : '当前任务缺少可用语义生成器、证据或输入预算；请查看任务计划与检查结果。'}`
+    : `本地任务状态为待处理。${run.stopReason === 'needs_input' ? '请补充明确的操作目的或来源范围。' : '当前任务缺少可用语义生成器、证据或输入预算；请查看任务计划与检查结果。'}`
+  const verification = run.state.artifactVerification as { status: string; semantic: Array<{ name: string; status: string; detail: string }>; program: Array<{ name: string; status: string; detail: string }> } | undefined
+  const ready = Boolean(candidate?.artifact && verification?.status === 'pass' && run.stopReason === 'artifact_ready')
+  const last = run.steps.at(-1)
+  const failed = verification && [...verification.program, ...verification.semantic].find(check => check.status !== 'pass')
+  const message = ready ? undefined
+    : run.stopReason === 'needs_input' ? '请补充任务要求或指定视角人物。'
+    : run.stopReason === 'budget_exhausted' ? '任务超出输入或生成预算，请缩短原文或拆分任务。'
+    : last?.observation.error?.code === 'TIMEOUT' ? '生成或检查超时，请缩小范围后重试。'
+    : failed?.name === 'evidence_format_and_version' ? '引用的资料不在本次范围内或版本已变化，请刷新资料后重试。'
+    : failed ? `候选未通过检查。首个问题为「${failed.detail}」，请调整要求后重试。`
+    : last?.observation.error?.message
+      || (last?.tool === 'task.context' ? '原文超过预算或缺少证据，请缩小输入范围。'
+        : '未生成可用候选，请在设置中检查模型配置和离线模式后重试。')
   const model = Object.values(run.modelVersions)[0] ?? 'local-rules-v1'
   const generationId = sql.id()
   sql.run(
@@ -76,10 +96,8 @@ export async function runGenerationTask(input: TaskInput) {
     runId: run.id,
     output,
     model,
-    executionStatus:
-      candidate?.artifact && (run.state.artifactVerification as { status?: string })?.status === 'pass'
-        ? ('candidate' as const)
-        : ('pending' as const),
+    executionStatus: ready ? ('candidate' as const) : ('pending' as const),
+    message,
     verification: run.state.artifactVerification ?? null,
     adaptation: run.adaptation,
     citations: (context?.evidence ?? []).map((e) => ({

@@ -1,0 +1,519 @@
+import { chapterGoal } from '../../shared/prose'
+import { ScriptPreview } from './Screenplay'
+import { useActivity } from '../activity-context'
+import { CopyCandidate, type NewChapterTarget } from './WriteCandidate'
+import { useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react'
+import { AlertTriangle, Check, CheckCircle2, Eye, Loader2, ShieldCheck, Sparkles } from 'lucide-react'
+import { commitProse, post, streamEvents } from '../api'
+import type { Chapter, FormatType, StoryBeat } from '../types'
+import { Badge, Button, Field, Textarea } from './ui'
+
+interface ReaderState {
+  knownFacts: string[]
+  suspicions: string[]
+  misconceptions: string[]
+  rememberedClues: string[]
+  openQuestions: string[]
+  emotions: { curiosity: number; tension: number; surprise: number; confusion: number }
+  summary: string
+}
+
+interface Comparison {
+  verdict: 'match' | 'clue_too_weak' | 'spoiled' | 'confused' | 'goal_conflict'
+  passed: boolean
+  summary: string
+  rewriteGuidance: string
+  exitLevel: 'none' | 'exit_1_rewrite' | 'exit_2_replan'
+}
+
+interface ScoutReport {
+  directHits: number
+  multiHopHits: number
+  activeFacts: number
+  foreshadowingCount: number
+  parallelMs: number
+}
+
+const phases = {
+  scouting: [0, '正在检索前文、事实与伏笔'],
+  drafting: [1, '正在撰写正文'],
+  rewriting: [1, '正在根据检查结果修订'],
+  guarding: [2, '正在核对事实与保密边界'],
+  reader_sim: [3, '正在模拟首次阅读'],
+  comparing: [3, '正在比对读者反应'],
+  ready: [4, '检验完成'],
+} as const
+
+export type SceneEvent =
+  | { type: 'stage'; stage: keyof typeof phases; message: string; elapsedMs: number }
+  | { type: 'scout_report'; data: ScoutReport }
+  | { type: 'reset' }
+  | { type: 'delta'; text: string; attempt: number }
+  | { type: 'adoptable'; prose: string; elapsedMs: number }
+  | { type: 'guard'; data: { passed: boolean; issues: Array<{ type: string; severity: string; message: string }> } }
+  | { type: 'reader'; data: { readerState: ReaderState; comparison: Comparison } }
+  | { type: 'done'; result: { guard: { passed: boolean }; prose: string; elapsedMs: number; readerState: ReaderState | null; comparison: Comparison | null } }
+
+interface Props {
+  prepare: () => Promise<Chapter | null>
+  projectId: string
+  chapter: Chapter | null
+  formatType: FormatType
+  beat?: StoryBeat
+  newChapter: NewChapterTarget
+  ref: Ref<{ generate: () => void }>
+  hasNext: boolean
+  autoWrite: boolean
+  setAutoWrite: (value: boolean) => void
+  onCommitted: (advance: boolean) => Promise<void>
+}
+
+const VERDICT_LABEL: Record<string, string> = {
+  match: '符合预期',
+  clue_too_weak: '暗示偏弱',
+  spoiled: '疑似泄密',
+  confused: '读者困惑',
+  goal_conflict: '目标冲突（需调故事线）',
+}
+
+export function SuperAgentCopilot({ ref, projectId, chapter, formatType, beat, newChapter, prepare, onCommitted,
+  hasNext, autoWrite, setAutoWrite }: Props) {
+  const isScript = formatType === 'screenplay' || formatType === 'game_script'
+  const scriptLabel = formatType === 'game_script' ? '文案' : '剧本'
+  const activeBeatId = beat?.id
+  const [customGoal, setGoal] = useState<string>()
+  const goal = customGoal ?? (chapter ? chapterGoal(chapter, beat) : '')
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
+  const [canWriteText, setCanWriteText] = useState('')
+  const [secretText, setSecretText] = useState('')
+  const [shouldNoticeText, setShouldNoticeText] = useState('')
+  const [mustNotKnowText, setMustNotKnowText] = useState('')
+  const [useStrongWriter, setUseStrongWriter] = useState(false)
+  const [strictReader, setStrictReader] = useState(false)
+  const edited = useRef(false)
+  const [skipReader, setSkipReader] = useState(false)
+
+  const [running, setRunning] = useState(false)
+  const [phase, setPhase] = useState(-1)
+  const [stageMsg, setStageMsg] = useState('')
+  const [elapsedMs, setElapsedMs] = useState(0)
+  const [scout, setScout] = useState<ScoutReport | null>(null)
+  const [streamedProse, setStreamedProse] = useState('')
+  const [guardPassed, setGuardPassed] = useState<boolean | null>(null)
+  const [guardIssues, setGuardIssues] = useState<Array<{ type: string; severity: string; message: string }>>([])
+  const [readerState, setReaderState] = useState<ReaderState | null>(null)
+  const earlySave = useRef<{ chapterId: string; chapterRevision: number; prose: string } | null>(null)
+  const [comparison, setComparison] = useState<Comparison | null>(null)
+  const [error, setError] = useState('')
+  const [committing, setCommitting] = useState(false)
+  const [commitNotice, setCommitNotice] = useState('')
+  const request = useRef<AbortController | null>(null)
+  const generatedFrom = useRef<{ content: string; beatId?: string } | null>(null)
+  const [ready, setReady] = useState(false)
+  // A new-chapter write switches editors. Finish any already requested blind review
+  // against its saved revision even when that switch unmounts this copilot.
+  const latestReader = useRef<ReaderState | null>(null)
+  const activity = useActivity()
+  const [paused, setPaused] = useState(false)
+  const [editScript, setEditScript] = useState(false)
+  const attachLateReview = () => {
+    const receipt = earlySave.current
+    const review = latestReader.current
+    if (!receipt || !review) return
+    earlySave.current = null
+    const scene = request.current
+    void post<{ attached: boolean }>('/api/v2/super-agent/reader-snapshot', {
+      projectId, beatId: activeBeatId, ...receipt, readerState: review,
+    }).then(({ attached }) => {
+      if (attached && scene === request.current) setCommitNotice('正文已保存，读者快照已补入记忆。可从历史版本恢复。')
+    }).catch(() => {
+      if (scene === request.current) setError('正文已保存，读者快照保存失败。')
+    })
+  }
+  useEffect(() => {
+    if (!beat) return
+    try { setCanWriteText((JSON.parse(beat.can_write || '[]') as string[]).join('\n')) } catch { /* legacy data */ }
+    try { setSecretText((JSON.parse(beat.secret_constraints || '[]') as string[]).join('\n')) } catch { /* legacy data */ }
+    try {
+      const eff = JSON.parse(beat.target_reader_effect || '{}') as { shouldNotice?: string[]; mustNotKnow?: string[] }
+      setShouldNoticeText((eff.shouldNotice || []).join('\n'))
+      setMustNotKnowText((eff.mustNotKnow || []).join('\n'))
+    } catch { /* legacy data */ }
+  }, [activeBeatId])
+
+  const splitLines = (s: string) => s.split('\n').map((x) => x.trim()).filter(Boolean)
+
+  useImperativeHandle(ref, () => ({ generate: runScene }))
+  const runScene = async () => {
+    if (!projectId || !chapter || running || committing) return
+    if (ready && streamedProse.trim() && !window.confirm('换一版将替换当前尚未采纳的候选，继续吗？')) return
+    await activity.run(writeScene)
+  }
+  const writeScene = async (controller: AbortController) => {
+    request.current = controller
+    generatedFrom.current = null
+    setPaused(false)
+    setEditScript(false)
+    earlySave.current = null
+    latestReader.current = null
+    setGuardPassed(null)
+    edited.current = false
+    let released = false
+    setReady(false)
+    setRunning(true)
+    setError('')
+    setCommitNotice('')
+    setScout(null)
+    if (!paused) setStreamedProse('')
+    setGuardIssues([])
+    setReaderState(null)
+    setComparison(null)
+    setPhase(0)
+    setElapsedMs(0)
+    setStageMsg('正在准备本章资料…')
+
+    try {
+      const source = await prepare()
+      if (!source || source.id !== chapter?.id) throw new Error('请先保存当前章节。')
+      const release = async (prose: string, review: ReaderState | null) => {
+        released = true
+        generatedFrom.current = { content: source.content, beatId: activeBeatId }
+        setStreamedProse(prose)
+        setReady(true)
+        if (autoWrite && !source.content.trim() && mounted.current && !controller.signal.aborted) {
+          await commit('append', hasNext, { prose, review })
+        }
+      }
+      const body = {
+        projectId,
+        chapterId: chapter?.id,
+        beatId: activeBeatId || undefined,
+        goal: (customGoal?.trim() || chapterGoal(source, beat)) +
+          (paused && streamedProse.trim() ? '\n请参考以下暂停后编辑的片段，重新生成完整一场：\n' + streamedProse : ''),
+        formatType,
+        targetWords: source.target_words,
+        povName: chapter?.pov || undefined,
+        storyTick: chapter?.story_tick ?? undefined,
+        canWrite: splitLines(canWriteText),
+        secretConstraints: splitLines(secretText),
+        targetReaderEffect: {
+          shouldNotice: splitLines(shouldNoticeText),
+          mustNotKnow: splitLines(mustNotKnowText),
+        },
+        useStrongWriter,
+        skipReader, strictReader,
+        maxRevisions: 2,
+      }
+      let lastAttempt = paused ? -1 : 1
+      for await (const ev of streamEvents<SceneEvent>('/api/v2/super-agent/scene-stream', body, controller.signal, 660000)) {
+        controller.signal.throwIfAborted()
+        if (edited.current) continue
+        if (ev.type === 'stage') {
+          const [index, label] = phases[ev.stage]
+          setPhase(index)
+          setStageMsg(ev.stage === 'ready' ? ev.message : label)
+          if (ev.stage === 'rewriting') {
+            setGuardPassed(null)
+            setGuardIssues([])
+            setComparison(null)
+            setReaderState(null)
+          }
+          setElapsedMs(ev.elapsedMs || 0)
+        } else if (ev.type === 'scout_report') {
+          setScout(ev.data)
+        } else if (ev.type === 'reset') {
+          setStreamedProse('')
+          setStageMsg('正文被截断，已增加生成长度，正在重写…')
+        } else if (ev.type === 'delta') {
+          if (ev.attempt !== lastAttempt) {
+            lastAttempt = ev.attempt
+            setStreamedProse(ev.text)
+          } else {
+            setStreamedProse((prev) => prev + ev.text)
+          }
+        } else if (ev.type === 'guard') {
+          setGuardPassed(ev.data.passed)
+          setGuardIssues(ev.data.issues || [])
+        } else if (ev.type === 'adoptable') {
+          setElapsedMs(ev.elapsedMs)
+          if (ev.prose.trim() && !released) await release(ev.prose, null)
+        } else if (ev.type === 'reader') {
+          latestReader.current = ev.data.readerState
+          attachLateReview()
+          setReaderState(ev.data.readerState)
+          setComparison(ev.data.comparison)
+        } else if (ev.type === 'done') {
+          if (!ev.result.prose?.trim()) throw new Error('未收到完整正文。')
+          if (!released) setStreamedProse(ev.result.prose)
+          setElapsedMs(ev.result.elapsedMs)
+          setGuardPassed(ev.result.guard.passed)
+          if (!ev.result.guard.passed) setPhase(2)
+          else if (ev.result.comparison && !ev.result.comparison.passed) setPhase(3)
+          latestReader.current = ev.result.readerState
+          attachLateReview()
+          setReaderState(ev.result.readerState)
+          setComparison(ev.result.comparison)
+          if (!released && ev.result.guard.passed && (!strictReader || ev.result.comparison?.passed)) {
+            await release(ev.result.prose, ev.result.readerState)
+          }
+        }
+      }
+    } catch (caught) {
+      setStageMsg('')
+      if (released) {
+        if (!edited.current) setError(controller.signal.aborted ? '盲测已取消，正文已保留。' : '盲测未完成，正文已保留。' + (caught as Error).message)
+        return
+      }
+      if (controller.signal.aborted) {
+        setPaused(true)
+        setEditScript(true)
+        setGuardPassed(null)
+        setStageMsg('已暂停。可修改目标与片段，重新生成完整候选。')
+      } else {
+        setGuardPassed(false)
+        setError((caught as Error).message)
+      }
+    } finally {
+      setRunning(false)
+    }
+  }
+
+  const commit = async (mode: 'append' | 'replace' | 'new', advance = false,
+    automatic?: { prose: string; review: ReaderState | null }) => {
+    const prose = automatic?.prose ?? streamedProse
+    const review = automatic ? automatic.review : readerState
+    if ((!automatic && !ready) || !prose.trim()) return
+    if (mode === 'replace' && chapter?.content && !window.confirm('确定用候选替换本章全部正文？当前版本将保留在历史中。')) return
+    setError('')
+    setCommitting(true)
+    setCommitNotice('')
+    try {
+      const source = await prepare()
+      if (!source || source.id !== chapter?.id) throw new Error('章节已切换，采纳已中止。')
+      if (generatedFrom.current?.beatId !== activeBeatId) throw new Error('节拍已切换，请重新生成。')
+      if (automatic && (source.content.trim() || !mounted.current || request.current?.signal.aborted)) {
+        setCommitNotice('已保留候选，未自动写入。')
+        return
+      }
+      if (!automatic && generatedFrom.current?.content !== source.content && !window.confirm('生成后正文已修改。仍要把这份候选应用到最新版本吗？')) return
+      if (mode === 'new') {
+        const row = await newChapter.write(source, streamedProse, readerState)
+        if (!readerState && !edited.current && running) {
+          earlySave.current = { chapterId: row.id, chapterRevision: row.revision, prose: streamedProse }
+          attachLateReview()
+        }
+        setReady(false)
+        setCommitNotice(`已写入「${row.title}」。`)
+        return
+      }
+      const receipt = await commitProse({
+        formatType,
+        baseRevision: source.revision,
+        projectId,
+        chapterId: chapter?.id,
+        beatId: activeBeatId || undefined,
+        prose,
+        mode,
+        readerState: review,
+      })
+      if (!review && !edited.current && (running || automatic)) {
+        earlySave.current = { chapterId: source.id, chapterRevision: receipt.chapterRevision, prose }
+        attachLateReview()
+      }
+      setReady(false)
+      const action = mode === 'append' ? '已追加到正文' : '已替换当前正文'
+      setCommitNotice(action + (review ? '，已更新读者快照和记忆，可从历史版本恢复。' : '，已更新记忆，可从历史版本恢复。'))
+      await onCommitted(advance)
+    } catch (caught) {
+      setError((caught as Error).message)
+    } finally {
+      setCommitting(false)
+    }
+  }
+
+  const canCommit = ready && !committing && chapter && streamedProse.trim()
+  return (
+    <div className="sa-copilot">
+      <ol className="agent-pipeline" aria-label="双视角写作进度">
+        {['并行取证', '流式撰写', '规则防泄密', '盲测读者'].map((label, index) => {
+          const skipped = index === 3 && skipReader && (phase < 4 || !readerState)
+          const active = running && phase === index && !skipped
+          const done = phase > index && !skipped && !edited.current
+          return <li key={label} aria-current={active ? 'step' : undefined}
+            className={done ? 'complete' : skipped ? 'skipped' : ''}>
+            <b>{done ? <Check size={12} /> : skipped ? '–' : index + 1}</b>{label}
+          </li>
+        })}
+      </ol>
+      {running && !streamedProse && <div aria-hidden="true" className="skeleton" />}
+      {beat && (
+        <div className="sa-beat-banner">
+          <Sparkles size={13} />
+          <span>已载入故事线节拍：<strong>{beat.title}</strong></span>
+        </div>
+      )}
+
+      {(stageMsg || running) && (
+        <div className="sa-stage-bar">
+          <span>{stageMsg}</span>
+          {elapsedMs > 0 && <small>{(elapsedMs / 1000).toFixed(1)}s</small>}
+          {running && <Button variant="ghost" onClick={activity.pause}>暂停并重新编辑</Button>}
+        </div>
+      )}
+
+      {(streamedProse || ready) && <div className="sa-guard-status" role="status">
+        <ShieldCheck size={16} />规则与防泄密检查
+        <Badge tone={guardPassed === null ? 'neutral' : guardPassed ? 'teal' : 'red'}>
+          {paused ? '草稿未核验' : edited.current ? '已编辑，需复核' : guardPassed === null ? '检查中' : guardPassed ? '已通过' : '未通过'}
+        </Badge>
+      </div>}
+      {guardIssues.length > 0 && (
+        <div className="sa-guard-box">
+          <strong><AlertTriangle size={13} /> 规则与防泄密初检提示</strong>
+          {guardIssues.map((issue, idx) => (
+            <p key={idx} className={issue.severity === 'hard' ? 'hard' : 'soft'}>{issue.message}</p>
+          ))}
+        </div>
+      )}
+
+      {error && <p role="alert" className="generate-error">{error}</p>}
+
+      {(streamedProse || ready || paused) && (
+        <div className="sa-prose-box">
+          <header>
+            <strong>候选正文</strong>
+            {ready && <Button variant="ghost" disabled={!canCommit} onClick={() => commit('replace')}>替换本章正文</Button>}
+            {isScript && (ready || paused) && <Button variant="ghost" onClick={() => setEditScript(v => !v)}>{editScript ? scriptLabel + '预览' : '编辑' + scriptLabel}</Button>}
+            {(ready || paused) && <CopyCandidate text={streamedProse} />}
+            <small>{streamedProse.replace(/\s/g, '').length} 字</small>
+          </header>
+          {isScript && !editScript ? <ScriptPreview game={formatType === 'game_script'} text={streamedProse} />
+            : ready || paused ? <Textarea aria-label="微调候选正文" rows={10} disabled={committing} value={streamedProse} onChange={event => {
+              edited.current = true
+              if (running) activity.pause()
+              setStageMsg('')
+              setStreamedProse(event.target.value)
+              setReaderState(null)
+              setComparison(null)
+              setGuardPassed(null)
+              setGuardIssues([])
+              if (!paused) setCommitNotice('已手动微调，原盲测结果不再适用。')
+            }} /> : <pre className={formatType === 'short_drama' ? 'fountain-preview' : ''}>{streamedProse}</pre>}
+          <div className="sa-commit-actions">
+            <Button variant={hasNext ? 'secondary' : 'primary'} disabled={!canCommit} onClick={() => commit('append')}>
+              {committing ? <Loader2 className="spin" size={14} /> : <Check size={14} />} 写入当前章
+            </Button>
+            {hasNext && <Button disabled={!canCommit} onClick={() => commit('append', true)}>写入本章并切到下一章 →</Button>}
+            <Button variant="secondary" disabled={!canCommit} onClick={() => commit('new')}>
+              {newChapter.label}
+            </Button>
+          </div>
+          {commitNotice && <p className="adoption-notice">{commitNotice}</p>}
+        </div>
+      )}
+
+      {readerState && comparison && (
+        <div className={`sa-reader-card ${comparison.passed ? 'passed' : 'failed'}`}>
+          <header>
+            <div>
+              {comparison.passed ? <CheckCircle2 size={15} /> : <ShieldCheck size={15} />}
+              <strong>盲测读者反馈</strong>
+            </div>
+            <Badge tone={comparison.passed ? 'teal' : 'red'}>{VERDICT_LABEL[comparison.verdict] || comparison.verdict}</Badge>
+          </header>
+          <p className="sa-reader-summary">{comparison.summary}</p>
+          <div className="sa-emotions">
+            {[
+              ['好奇', readerState.emotions.curiosity],
+              ['紧张', readerState.emotions.tension],
+              ['惊讶', readerState.emotions.surprise],
+              ['困惑', readerState.emotions.confusion],
+            ].map(([label, val]) => (
+              <div key={String(label)} className="sa-emo-row">
+                <span>{label}</span>
+                <div className="sa-emo-bar"><i style={{ width: `${Math.min(100, Math.max(0, Number(val)))}%` }} /></div>
+                <small>{val}</small>
+              </div>
+            ))}
+          </div>
+          <div className="sa-reader-lists">
+            {readerState.rememberedClues.length > 0 && <p><strong>记住线索：</strong>{readerState.rememberedClues.join('；')}</p>}
+            {readerState.suspicions.length > 0 && <p><strong>产生怀疑：</strong>{readerState.suspicions.join('；')}</p>}
+            {readerState.openQuestions.length > 0 && <p><strong>想追问：</strong>{readerState.openQuestions.join('；')}</p>}
+          </div>
+          {comparison.exitLevel === 'exit_2_replan' && (
+            <p className="sa-exit2-warn"><Eye size={13} /> 建议回到「大纲与故事线」调整信息揭示顺序。</p>
+          )}
+        </div>
+      )}
+      {scout && (
+        <div className="sa-scout-pills">
+          <Badge tone="teal">并行取证 {scout.parallelMs}ms</Badge>
+          <Badge>直搜 {scout.directHits}</Badge>
+          <Badge>关联线索 {scout.multiHopHits}</Badge>
+          <Badge>有效事实 {scout.activeFacts}</Badge>
+          <Badge>伏笔 {scout.foreshadowingCount}</Badge>
+        </div>
+      )}
+
+      <Button className="one-click" onClick={runScene} disabled={running || committing || !chapter}>
+        {running ? <><Loader2 className="spin" size={15} />{generatedFrom.current && streamedProse && (ready || commitNotice) ? '后台盲测中…' : '正在写作…'}</> : paused ? '重新生成' : streamedProse ? '⚡ 换一版' : '⚡ 一键生成本章正文'}
+      </Button>
+      <label className="sa-check">
+        <input type="checkbox" checked={autoWrite} disabled={running || committing} onChange={e => setAutoWrite(e.target.checked)} />
+        空白章生成后自动写入{hasNext ? '并切到下一章' : ''}
+      </label>
+        <Field label="微调本场目标（可选）">
+          <Textarea
+            rows={3}
+            value={goal}
+            onChange={(e) => setGoal(e.target.value)}
+            placeholder={formatType === 'game_script' ? '可留空，或指定任务目标、玩家选项和状态变化' : formatType === 'screenplay' || formatType === 'short_drama'
+              ? '例如：第3场 内景 档案室 夜，主角试探管理员，对白暗藏锋芒但不能点破真相'
+              : '例如：林雾向管理员询问旧钟楼火灾记录，管理员神情紧张并护住口袋里的硬物'}
+          />
+        </Field>
+
+      <details className="sa-settings">
+        <summary>信息边界与读者预期</summary>
+          <div className="sa-boundaries">
+            <Field label="可写线索（每行一条）">
+              <Textarea rows={2} value={canWriteText} onChange={(e) => setCanWriteText(e.target.value)} placeholder="角色可观察到的动作、对话、细节" />
+            </Field>
+            <Field label="保密约束（盲测读者不可见）">
+              <Textarea rows={2} value={secretText} onChange={(e) => setSecretText(e.target.value)} placeholder="隐藏真相，Writer 只能通过潜台词暗示，严禁直说" />
+            </Field>
+            <div className="sa-two-col">
+              <Field label="希望读者注意到">
+                <Textarea rows={2} value={shouldNoticeText} onChange={(e) => setShouldNoticeText(e.target.value)} placeholder="例如：管理员紧张、口袋硬物" />
+              </Field>
+              <Field label="禁止读者猜破">
+                <Textarea rows={2} value={mustNotKnowText} onChange={(e) => setMustNotKnowText(e.target.value)} placeholder="例如：钥匙打开暗柜" />
+              </Field>
+            </div>
+          </div>
+      </details>
+      <details className="sa-settings">
+        <summary>高级选项 · 模型与盲测</summary>
+        <div className="sa-toggles">
+          <label className="sa-check">
+            <input type="checkbox" checked={useStrongWriter} onChange={(e) => setUseStrongWriter(e.target.checked)} />
+            <span>强模型主笔</span>
+          </label>
+          <label className="sa-check">
+            <input type="checkbox" disabled={running || skipReader} checked={strictReader} onChange={e => setStrictReader(e.target.checked)} />
+            <span>严格双视角门禁</span>
+          </label>
+          <label className="sa-check">
+            <input type="checkbox" disabled={running || strictReader} checked={skipReader} onChange={(e) => setSkipReader(e.target.checked)} />
+            <span>极速跳过盲测</span>
+          </label>
+        </div>
+      </details>
+    </div>
+  )
+}

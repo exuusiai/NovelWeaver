@@ -11,8 +11,8 @@ export const taskProfiles: TaskProfile[] = [
     contextPolicy: 'author',
     toolAllowlist: artifactTools,
     evaluationSpec: ['intent', 'narrative_structure', 'canon_boundary'],
-    contextTokens: 5000,
-    outputTokens: 2000,
+    contextTokens: 48000,
+    outputTokens: 16000,
   },
   {
     id: 'draft.standalone',
@@ -23,8 +23,8 @@ export const taskProfiles: TaskProfile[] = [
     contextPolicy: 'minimal',
     toolAllowlist: artifactTools,
     evaluationSpec: ['goal_repair', 'fact_preservation', 'author_intent'],
-    contextTokens: 2000,
-    outputTokens: 2000,
+    contextTokens: 48000,
+    outputTokens: 12000,
   },
   {
     id: 'draft.continuation',
@@ -35,8 +35,8 @@ export const taskProfiles: TaskProfile[] = [
     contextPolicy: 'continuity',
     toolAllowlist: ['task.context', 'draft.plan', ...artifactTools.slice(1)],
     evaluationSpec: ['continuity', 'fact_preservation', 'pov'],
-    contextTokens: 5000,
-    outputTokens: 2000,
+    contextTokens: 48000,
+    outputTokens: 12000,
   },
   {
     id: 'revision.local',
@@ -59,8 +59,8 @@ export const taskProfiles: TaskProfile[] = [
       'episode.finish',
     ],
     evaluationSpec: ['goal_repair', 'fact_preservation', 'unsupported_additions', 'pov'],
-    contextTokens: 4000,
-    outputTokens: 1500,
+    contextTokens: 48000,
+    outputTokens: 12000,
   },
   {
     id: 'review.consistency',
@@ -71,8 +71,8 @@ export const taskProfiles: TaskProfile[] = [
     contextPolicy: 'author',
     toolAllowlist: ['task.context', 'review.rules', 'impact.analyze', ...artifactTools.slice(1)],
     evaluationSpec: ['evidence_support', 'scope', 'uncertainty'],
-    contextTokens: 5000,
-    outputTokens: 1500,
+    contextTokens: 48000,
+    outputTokens: 12000,
   },
   {
     id: 'analysis.structure',
@@ -83,8 +83,8 @@ export const taskProfiles: TaskProfile[] = [
     contextPolicy: 'source',
     toolAllowlist: artifactTools,
     evaluationSpec: ['source_alignment', 'coverage', 'state_changes'],
-    contextTokens: 5000,
-    outputTokens: 2000,
+    contextTokens: 48000,
+    outputTokens: 12000,
   },
   {
     id: 'project.qa',
@@ -95,8 +95,8 @@ export const taskProfiles: TaskProfile[] = [
     contextPolicy: 'question',
     toolAllowlist: artifactTools,
     evaluationSpec: ['evidence_support', 'knowledge_boundary'],
-    contextTokens: 3000,
-    outputTokens: 1000,
+    contextTokens: 48000,
+    outputTokens: 12000,
   },
   {
     id: 'analysis.general',
@@ -107,8 +107,8 @@ export const taskProfiles: TaskProfile[] = [
     contextPolicy: 'author',
     toolAllowlist: artifactTools,
     evaluationSpec: ['evidence_support', 'author_intent'],
-    contextTokens: 4000,
-    outputTokens: 1500,
+    contextTokens: 48000,
+    outputTokens: 12000,
   },
 ]
 export function getTaskProfile(id: string, version = '1.0.0') {

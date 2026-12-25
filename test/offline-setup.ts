@@ -1,6 +1,9 @@
 // All automatic tests use synthetic in-memory data. Remote transport must be mocked.
 process.env.NOVELWEAVER_DATA_DIR = ':memory:'
+process.env.DOTENV_CONFIG_PATH = '/dev/null'
 process.env.AI_API_KEY = ''
+process.env.AI_MODEL = ''
+process.env.AI_STRONG_MODEL = ''
 process.env.AI_BASE_URL = ''
 process.env.AI_EMBEDDING_MODEL = ''
 process.env.HARNESS_MODEL_ENABLED = '0'
