@@ -3,7 +3,7 @@ import { OnboardingTour } from './OnboardingTour'
 import { useEffect, useState } from 'react'
 import { NavLink, useLocation, useNavigate } from 'react-router-dom'
 import {
-  House, ChevronLeft, BookOpenText, Boxes, BrainCircuit, ChevronDown, CircleGauge, CornerDownLeft,
+  House, ArrowLeft, BookOpenText, Boxes, BrainCircuit, ChevronDown, CircleGauge, CornerDownLeft,
   FileUp, FlaskConical, Layers, ListChecks, Network, Menu, PanelLeftClose, PenLine, Pin, PinOff, Plus, Search, Settings, ShieldCheck, Sparkles,
 } from 'lucide-react'
 import { useProject } from '../project-context'
@@ -55,6 +55,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [paletteQuery, setPaletteQuery] = useState('')
   const [paletteIndex, setPaletteIndex] = useState(0)
   const home = location.pathname === '/'
+  const [narrow, setNarrow] = useState(() => matchMedia('(max-width: 860px)').matches)
+  useEffect(() => {
+    const media = matchMedia('(max-width: 860px)')
+    const update = () => setNarrow(media.matches)
+    media.addEventListener('change', update)
+    return () => media.removeEventListener('change', update)
+  }, [])
+  const sidebarLabel = (label: string, hint = label) => ({
+    'aria-label': label,
+    'data-tooltip': !home && (collapsed || narrow) ? hint : undefined,
+  })
   const [switching, setSwitching] = useState(false)
   const active = longFormat(project?.format_type)
   const mode = modes[active]
@@ -136,16 +147,23 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     } finally { setSwitching(false) }
   }
 
-  return <div className={`app-shell ${home ? 'shelf-shell' : ''} ${collapsed ? 'sidebar-collapsed' : ''} ${pinned ? 'sidebar-pinned' : 'sidebar-floating'}`}>
+  const sidebarMode = home ? 'shelf-shell' : collapsed ? 'sidebar-collapsed' : pinned ? 'sidebar-pinned' : 'sidebar-floating'
+  return <div className={`app-shell ${sidebarMode}`}>
     <ControlTooltip />
     <aside className="sidebar">
-      <NavLink to="/" end className="brand" {...tooltip('返回书架与创作首页')} onClick={event => {
+      <NavLink to="/" end className="brand" {...sidebarLabel('返回书架与创作首页', '返回书架')} onClick={event => {
         if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button) return
         event.preventDefault()
         backHome()
       }}>
-        <div className="brand-mark">{home ? <BookOpenText size={19} /> : <ChevronLeft size={19} />}</div>
-        {!home && project ? <ProjectSpine project={project} /> : <div><strong>NovelWeaver</strong><span>叙事创作工作台</span></div>}
+        <div className="brand-mark"><BookOpenText size={19} strokeWidth={1.8} /></div>
+        <div className="brand-copy">
+          <div className="brand-line">
+            <strong>NovelWeaver</strong>
+            <span className="brand-hint" aria-hidden="true"><ArrowLeft size={13} />书架</span>
+          </div>
+          {!home && project ? <ProjectSpine project={project} compact /> : <span className="brand-subtitle">叙事创作工作台</span>}
+        </div>
       </NavLink>
       {!home && <>
         <div className="project-switcher">
@@ -153,8 +171,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <div className="project-select-wrap"><select id="active-project" disabled={!projects.length} value={projectId} onChange={(event) => setProjectId(event.target.value)}>{projects.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select><ChevronDown size={15} /></div>
           <button className="new-project" onClick={() => backHome(true)}><Plus size={15} /> 新建项目</button>
         </div>
-        <nav aria-label="项目工作区">{nav.map(([to, label, Icon]) => <NavLink key={to} to={navTarget(to)} {...tooltip(label)}><ActivityIcon entry={routes[to]}><Icon size={18} /></ActivityIcon><span>{label}</span>{to === '/review' && (project?.open_review_count ?? 0) > 0 && <b>{project?.open_review_count}</b>}</NavLink>)}</nav>
-        <div className="sidebar-foot"><div className={`model-dot ${modelStatus?.verifiedAt ? '' : 'warning'}`} /><span>{statusLabel}</span><button className="sidebar-pin" onClick={() => setPinned((value) => !value)} {...tooltip(pinned ? '取消固定左侧栏' : '固定左侧栏')}>{pinned ? <Pin size={15} /> : <PinOff size={15} />}</button></div>
+        <nav aria-label="项目工作区">{nav.map(([to, label, Icon]) => <NavLink key={to} to={navTarget(to)} {...sidebarLabel(label)}><ActivityIcon entry={routes[to]}><Icon size={18} /></ActivityIcon><span>{label}</span>{to === '/review' && (project?.open_review_count ?? 0) > 0 && <b>{project?.open_review_count}</b>}</NavLink>)}</nav>
+        <div className="sidebar-foot"><div className={`model-dot ${modelStatus?.verifiedAt ? '' : 'warning'}`} /><span>{statusLabel}</span><button className="sidebar-pin" onClick={() => setPinned((value) => !value)} {...sidebarLabel(pinned ? '取消固定左侧栏' : '固定左侧栏')}>{pinned ? <Pin size={15} /> : <PinOff size={15} />}</button></div>
       </>}
     </aside>
     <main className="main-area">

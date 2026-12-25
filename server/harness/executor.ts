@@ -5,7 +5,7 @@ import { sql } from '../db.ts'
 import { estimateTokens } from '../memory.ts'
 import { taskInputSchema } from '../tasks/contracts.ts'
 import { resolveTask, hashPlan } from '../tasks/resolve.ts'
-import { getTaskProfile } from '../tasks/profiles.ts'
+import { defaultTaskTokens, getTaskProfile } from '../tasks/profiles.ts'
 import { captureProject, getRun, projectRevision, saveRun, snapshotRun } from './store.ts'
 import {
   assertActive,
@@ -40,14 +40,14 @@ export const runRequest = z.object({
   budget: z
     .object({
       maxCalls: z.number().int().min(1).max(100).default(24),
-      maxTokens: z.number().int().min(1).max(200000).default(200000),
+      maxTokens: z.number().int().min(1).max(200000).default(defaultTaskTokens),
       timeoutMs: z.number().int().min(1).max(120000).default(120000),
       maxRetries: z.number().int().min(0).max(3).default(1),
       maxOutputTokens: z.number().int().min(1).max(16000).default(12000),
     })
     .default({
       maxCalls: 24,
-      maxTokens: 200000,
+      maxTokens: defaultTaskTokens,
       timeoutMs: 120000,
       maxRetries: 1,
       maxOutputTokens: 12000,
@@ -421,7 +421,8 @@ export class Executor {
         assertActive(controller.signal)
         const checked = spec.output.safeParse(result.output)
         if (!checked.success) throw new ToolError('INVALID_OUTPUT', checked.error.message)
-        const outputTokens = result.usage?.outputTokens ?? estimateTokens(JSON.stringify(checked.data))
+        const outputTokens = result.usage?.outputTokens ?? spec.estimateOutputTokens?.(checked.data)
+          ?? estimateTokens(JSON.stringify(checked.data))
         const actualInput = result.usage?.inputTokens ?? inputTokens
         observation = {
           status: result.status ?? 'ok',

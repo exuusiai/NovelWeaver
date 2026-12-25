@@ -1,5 +1,10 @@
 import type { TaskProfile } from './contracts.ts'
 
+// The per-call ceiling also has to accommodate long author guides and the
+// candidate during verification. Bound automatic book context separately.
+export const planningInputTokens = 8000
+export const defaultTaskTokens = 200000
+
 const artifactTools = ['task.context', 'artifact.generate', 'artifact.verify', 'episode.finish']
 export const taskProfiles: TaskProfile[] = [
   {

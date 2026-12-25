@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { taskInputSchema, TASK_SCHEMA_VERSION, type TaskResolution, type Operation } from './contracts.ts'
-import { getTaskProfile } from './profiles.ts'
+import { defaultTaskTokens, getTaskProfile } from './profiles.ts'
 
 export const ROUTER_VERSION = 'rules.1.0.0'
 export const hashPlan = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
@@ -157,7 +157,7 @@ export function resolveTask(raw: unknown, capabilities: Record<string, boolean> 
     evaluationSpecVersion: '1.0.0',
     budget: {
       maxCalls: i.budget?.maxCalls ?? 24,
-      maxTokens: i.budget?.maxTokens ?? 200000,
+      maxTokens: i.budget?.maxTokens ?? defaultTaskTokens,
       timeoutMs: i.budget?.timeoutMs ?? 120000,
       maxRetries: i.budget?.maxRetries ?? (interactive ? 0 : 1),
       maxOutputTokens,

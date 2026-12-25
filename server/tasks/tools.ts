@@ -6,7 +6,7 @@ import { getFormatProfile } from '../formats.ts'
 import { z } from 'zod'
 import { sql } from '../db.ts'
 import { estimateTokens } from '../memory.ts'
-import { selectSettings, packContext, type Selection } from '../context-selection.ts'
+import { selectSettings, packContext, packPlanningContext, planningLine, type Selection } from '../context-selection.ts'
 import { precheckChapter } from '../review.ts'
 import {
   chapterEvidence,
@@ -19,7 +19,7 @@ import { contextSchema, checkSchema } from '../harness/schemas.ts'
 import { ToolError, type Run, type ToolRegistry, type Check } from '../harness/protocol.ts'
 import type { Adapters } from '../harness/adapters.ts'
 import { artifactSchema, type Artifact } from './contracts.ts'
-import { getTaskProfile } from './profiles.ts'
+import { getTaskProfile, planningInputTokens } from './profiles.ts'
 
 export function artifactContract(kind: string) {
   const schema = artifactSchema.options.find((option) => option.shape.kind.safeParse(kind).success)
@@ -54,9 +54,13 @@ export function registerTaskTools(registry: ToolRegistry, adapters: Adapters) {
     effect: 'read',
     input: z.object({}),
     output: contextSchema,
+    // Local diagnostics, rejected items and evidence locators are not model output.
+    estimateOutputTokens: output => estimateTokens(output.text),
     async execute(_input, { run }) {
       const task = taskOfRun(run),
         plan = run.adaptation!.plan
+      const planning = plan.profileId === 'planning'
+      const includePlans = !planning || task.knowledgeView.audience === 'author'
       let selection: Selection = {
         items: [],
         evidence: [],
@@ -69,7 +73,7 @@ export function registerTaskTools(registry: ToolRegistry, adapters: Adapters) {
       if (excerpt && typeof run.request.chapterContent === 'string' && excerpt.text !== run.request.chapterContent)
         throw new ToolError('VERSION_CONFLICT', '选区已变化，请重新选择正文。')
       if (
-        plan.contextPolicy !== 'source' &&
+        !planning && plan.contextPolicy !== 'source' &&
         (plan.contextPolicy !== 'minimal' || task.continuityDepth === 'chapter') &&
         !(task.operation === 'draft' && task.continuityDepth === 'independent')
       )
@@ -89,7 +93,7 @@ export function registerTaskTools(registry: ToolRegistry, adapters: Adapters) {
       if (chapter && task.baseRevision !== chapter.revision &&
           !(task.artifactType === 'draft' && task.baseRevision && matchesProseRevision(chapter, task.baseRevision)))
         throw new ToolError('VERSION_CONFLICT', '任务源稿已改变。')
-      const source = excerpt?.text ??
+      const source = planning ? '' : excerpt?.text ??
         (typeof run.request.chapterContent === 'string' ? run.request.chapterContent : (chapter?.content ?? ''))
       // Exact source is mandatory for extraction/review; no silent truncation of source or constraints.
       if (source && (excerpt || plan.contextPolicy !== 'minimal')) {
@@ -116,7 +120,7 @@ export function registerTaskTools(registry: ToolRegistry, adapters: Adapters) {
               task.chapterId,
             )?.content
           : undefined)
-      if (typeof outline === 'string' && outline) {
+      if (typeof outline === 'string' && outline && includePlans) {
         const explicit = typeof run.request.chapterOutline === 'string'
         const value = explicit ? outline : recordText(run.projectId, 'chapter_outline', task.chapterId!)!
         const ev = recordEvidence(
@@ -127,19 +131,20 @@ export function registerTaskTools(registry: ToolRegistry, adapters: Adapters) {
           'author_plan',
           explicit ? null : task.chapterId,
         )
-        selection.evidence.push(ev)
+        const outlineText = planning ? planningLine(outline, 600) : outline
+        selection.evidence.push(planning ? { ...ev, text: outlineText } : ev)
         selection.items.push({
           id: 'author-outline',
           kind: 'author',
           label: '作者计划',
-          text: `【作者计划 ${ev.id}，角色不可直接表现知晓】${outline}`,
+          text: `【作者计划 ${ev.id}，角色不可直接表现知晓】${outlineText}`,
           priority: 950,
           tokens: 0,
           reason: 'explicit_outline',
           evidenceIds: [ev.id],
         })
       }
-      if (plan.contextPolicy === 'author') {
+      if (plan.contextPolicy === 'author' && includePlans) {
         const book = sql.get<{ id: string; content: string }>(
           "SELECT id,content FROM story_outlines WHERE project_id=? AND status='current' ORDER BY version DESC LIMIT 1",
           run.projectId,
@@ -152,12 +157,14 @@ export function registerTaskTools(registry: ToolRegistry, adapters: Adapters) {
             recordText(run.projectId, 'book_outline', book.id)!,
             'author_plan',
           )
-          selection.evidence.push(ev)
+          // Keep the complete source version for stale-plan verification.
+          const outlineText = planning ? planningLine(book.content, 800) : book.content
+          selection.evidence.push(planning ? { ...ev, text: outlineText } : ev)
           selection.items.push({
             id: 'book-outline',
             kind: 'author',
             label: '全书规划',
-            text: `【作者计划 ${ev.id}，尚未发生】${book.content}`,
+            text: `【作者计划 ${ev.id}，尚未发生】${outlineText}`,
             priority: 900,
             tokens: 0,
             reason: 'author_plan',
@@ -165,13 +172,7 @@ export function registerTaskTools(registry: ToolRegistry, adapters: Adapters) {
           })
         }
       }
-      const overhead =
-        estimateTokens(
-          JSON.stringify({
-            task,
-            ...writingContract(run, task.artifactType),
-          }),
-        ) + 256
+      const overhead = estimateTokens(JSON.stringify(artifactInput(run, ''))) + 256
       // The checker receives the generated artifact alongside the original context.
       // Reserve room for it before adding optional background material.
       const reserve = plan.evaluationSpec.length
@@ -186,7 +187,12 @@ export function registerTaskTools(registry: ToolRegistry, adapters: Adapters) {
           overhead,
       )
       if (capacity < 1) throw new ToolError('BUDGET_EXHAUSTED', '任务与约束已占满输入预算。')
-      const packed = packContext(selection, capacity)
+      // Never shorten author instructions. A long guide may use the larger
+      // per-call window, leaving less room for optional background.
+      const packed = planning
+        ? packPlanningContext(run.projectId, task.knowledgeView, selection,
+            Math.min(capacity, Math.max(1024, planningInputTokens - overhead)))
+        : packContext(selection, capacity)
       run.state.sourceText = source
       run.state.contextOverhead = {
         tokens: overhead,
@@ -388,6 +394,15 @@ export function registerTaskTools(registry: ToolRegistry, adapters: Adapters) {
       const known = new Set(ctx.evidence.map((e) => e.id))
       let valid = ids.every((id) => known.has(id))
       try {
+        // The digest groups many chapter summaries into a single volume item.
+        // Recheck the visible digest without attaching hundreds of full records.
+        if (plan.profileId === 'planning') {
+          const plans = [...ctx.report.included, ...ctx.report.trimmed].filter(item => item.kind === 'author')
+          const current = packPlanningContext(run.projectId, task.knowledgeView, {
+            items: plans, evidence: ctx.evidence, hits: [], excluded: [], diagnostics: [],
+          }, ctx.report.tokenBudget)
+          valid &&= current.text === ctx.text
+        }
         // Creative drafts may use no citations. Validate the IDs they actually
         // claim, without imposing freshness checks on unrelated retrieval hits.
         for (const evidence of ctx.evidence)
@@ -543,14 +558,14 @@ function writingContract(run: Run, kind: string) {
   }
 }
 
-function artifactInput(run: Run) {
+function artifactInput(run: Run, context = contextOf(run).text) {
   const task = taskOfRun(run),
     plan = run.adaptation!.plan
   const parts = (run.state.artifactParts as Artifact[] | undefined) ?? []
   return {
     task,
     role: getTaskProfile(plan.profileId, plan.profileVersion).modelRole,
-    context: contextOf(run).text,
+    context,
     previous: parts.map((p) => p.text).join('\n\n'),
     segment: parts.length + 1,
     segments: plan.segmentCount,

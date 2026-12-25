@@ -176,6 +176,7 @@ export interface ToolSpec<I = unknown, O = unknown> {
   input: z.ZodType<I>
   output: z.ZodType<O>
   estimateInputTokens?: (input: I, run: Run) => number
+  estimateOutputTokens?: (output: O) => number
   execute: (
     input: I,
     context: ToolContext,

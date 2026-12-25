@@ -9,7 +9,7 @@ import remarkGfm from 'remark-gfm'
 // is pending, and surface failures even for small modal and icon actions.
 function ActionButton({ onClick, disabled, ...props }: ButtonHTMLAttributes<HTMLButtonElement>) {
   const [busy, setBusy] = useState(false)
-  return <button {...props} disabled={disabled || busy} aria-busy={busy || undefined} onClick={async event => {
+  return <button {...props} title={'data-tooltip' in props ? undefined : props.title} disabled={disabled || busy} aria-busy={busy || undefined} onClick={async event => {
     try {
       const result: unknown = onClick?.(event)
       if (result instanceof Promise) {
@@ -25,9 +25,9 @@ export function Button({ className = '', variant = 'primary', ...props }: Button
   return <ActionButton className={`button button-${variant} ${className}`} {...props} />
 }
 
-export const tooltip = (label: string) => ({ 'aria-label': label, title: label, 'data-tooltip': label })
+export const tooltip = (label: string) => ({ 'aria-label': label, 'data-tooltip': label })
 
-// One fixed overlay outside scrolling panes also works for third-party graph controls.
+// Leave title-only controls (including third-party controls) to the browser.
 export function ControlTooltip() {
   useEffect(() => {
     const tip = document.createElement('div')
@@ -40,8 +40,8 @@ export function ControlTooltip() {
     const show = (event: Event) => {
       const target = event.target
       if (!(target instanceof Element)) return
-      const el = target.closest<HTMLElement>('[data-tooltip],button[title],a[title]')
-      const text = el?.dataset.tooltip || el?.title
+      const el = target.closest<HTMLElement>('[data-tooltip]')
+      const text = el?.dataset.tooltip
       if (!el || !text || (event.type === 'focusin' && !el.matches(':focus-visible'))) return
       if (el === current) return
       current = el
@@ -73,7 +73,7 @@ export function ControlTooltip() {
   return null
 }
 
-export function IconButton({ label, children, className = '', ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { label: string; children: ReactNode }) {
+export function IconButton({ label, children, className = '', ...props }: Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'title'> & { label: string; children: ReactNode }) {
   return <ActionButton className={`icon-button ${className}`} {...tooltip(label)} {...props}>{children}</ActionButton>
 }
 

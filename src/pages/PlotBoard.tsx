@@ -6,7 +6,7 @@ import { StorylineStudio } from './StorylineStudio'
 import { CopyCandidate } from '../components/WriteCandidate'
 import { InlineDraft } from '../components/InlineDraft'
 import { modes } from '../formats'
-import { blueprintSummary, longFormat } from '../../shared/formats'
+import { longFormat } from '../../shared/formats'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { BookPipeline } from '../components/BookPipeline'
 import { PlotWorkshop } from '../components/PlotWorkshop'
@@ -122,9 +122,8 @@ export function PlotBoard() {
     setSelectedOutlineId(saved.id); setOutlineDraft(saved.content); setOutlineEditing(true)
   }
   const generateOutline = () => activity.run(async ({ signal }) => {
-    const premise = project?.premise?.trim().slice(0, 12000)
     setGenerating(true)
-    const prompt = `请为${format.label}生成可修改的${format.plot}，按${format.structure}组织。${project ? blueprintSummary(project) : ''}已有剧情线：${data.plotlines.map(p => p.name + p.summary).join("\n").slice(0, 3200)}。\n\n剧情梗概：${premise || '项目尚未填写完整梗概，请结合现有项目资料形成合理候选。'}\n\n先判断适合的故事形态，不套三幕式。结构服从作者声明：若梗概或现有资料写明短篇/单线/无支线/实验性结构，必须遵守（主线唯一、可不设支线、不强行分卷）；只有中长篇且作者未限定时，才配置一条贯穿主线加至少两条支线（人物弧/谜团/感情线/势力线），并写清交汇与收束。输出必须包含：故事形态判断、核心读者承诺、主线与支线结构（含交汇点）、叙事驱动力、按卷/阶段/单元展开的大纲、各阶段关注中心与状态变化、关键人物/群体弧、伏笔与回收、结局方向、仍需作者决定的假设。内容要具体到可继续拆分章节。`
+    const prompt = `请为${format.label}生成可修改的${format.plot}，按${format.structure}组织。遵守项目的篇幅、卷章数量和伏笔规划，结合梗概、正史与已有卷章摘要，延续已写情节。资料不足处标明假设。\n\n先判断适合的故事形态，不套三幕式。结构服从作者声明：若梗概或现有资料写明短篇/单线/无支线/实验性结构，必须遵守（主线唯一、可不设支线、不强行分卷）；只有中长篇且作者未限定时，才配置一条贯穿主线加至少两条支线（人物弧/谜团/感情线/势力线），并写清交汇与收束。输出必须包含：故事形态判断、核心读者承诺、主线与支线结构（含交汇点）、叙事驱动力、按卷/阶段/单元展开的大纲、各阶段关注中心与状态变化、关键人物/群体弧、伏笔与回收、结局方向、仍需作者决定的假设。内容要具体到可继续拆分章节。`
     try { await storeOutline(await generateCandidate({ projectId, task: 'outline', prompt }, signal), format.plot, prompt, activeOutline?.id, activeOutline ? 'candidate' : 'current') } finally { setGenerating(false) }
   })
 
@@ -258,7 +257,7 @@ export function PlotBoard() {
             </select>}
           </div>
           <div>
-            <Button variant="secondary" onClick={generateOutline} disabled={locked}>{generating ? '正在生成…' : '一键生成全书大纲'}</Button>
+            <Button variant="secondary" onClick={generateOutline} disabled={locked}>{generating ? '正在生成…' : activeOutline ? '重新生成大纲' : '一键生成全书大纲'}</Button>
             <Button variant="secondary" onClick={() => split()} disabled={locked || activeOutline?.status !== 'current'}>
               {pending === 'book' ? '正在拆分…' : '一键拆分为分卷细纲'}
             </Button>

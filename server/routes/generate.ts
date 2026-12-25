@@ -1,14 +1,9 @@
-import { readPolicy } from '../planning-policy.ts'
 import { Router } from 'express'
 import { z } from 'zod'
 import { generate, generateStream } from '../ai.ts'
 import { asyncRoute, disconnectSignal, requireProject } from './helpers.ts'
 import { taskInputSchema } from '../tasks/contracts.ts'
 import { previewTaskContext } from '../tasks/service.ts'
-
-const generateRequestSchema = taskInputSchema.transform(body => body.task === 'outline' ? {
-  ...body, prompt: `按项目篇幅、卷章数量、伏笔密度与阶段规划全书：${JSON.stringify(readPolicy(body.projectId))}\n${body.prompt}`,
-} : body)
 
 export const generateRouter = Router()
 
@@ -19,13 +14,13 @@ generateRouter.post('/api/ai/context', asyncRoute(async (req, res) => {
 }))
 
 generateRouter.post('/api/ai/generate', asyncRoute(async (req, res) => {
-  const body = generateRequestSchema.parse(req.body)
+  const body = taskInputSchema.parse(req.body)
   requireProject(body.projectId)
   res.json(await generate(body, disconnectSignal(res)))
 }))
 
 generateRouter.post('/api/ai/generate/stream', asyncRoute(async (req, res) => {
-  const body = generateRequestSchema.parse(req.body)
+  const body = taskInputSchema.parse(req.body)
   requireProject(body.projectId)
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
   res.setHeader('Cache-Control', 'no-cache')

@@ -6,6 +6,8 @@ import { chatCompletionStream, defaultModel, getModelStatus, setRuntimeConfig } 
 import { sseData } from '../shared/sse.ts'
 import type { GenerationResult } from '../src/types.ts'
 import { sql } from './db.ts'
+import { estimateTokens } from './memory.ts'
+import { getRun } from './harness/store.ts'
 
 let server: Server
 let base: string
@@ -144,6 +146,90 @@ describe('interactive generation', () => {
     await json(`/api/chapters/${ch.id}`, { content: done.output }, 'PATCH')
     expect((await json(`/api/chapters/${ch.id}/summary/rewrite`, {})).summary).toContain('林雾')
     await json(`/api/chapters/${ch.id}/summary/rewrite`, { baseRevision: ch.revision }, 'POST', 409)
+  })
+
+  it.each([80, 330])('regenerates and verifies a bounded book outline for %i chapters', async count => {
+    const { id } = await json('/api/projects', { name: '潮汐', wordGoal: 1000000, premise: '寻回失落的航海图' })
+    const root = '/api/projects/' + id
+    const [first] = await json(root + '/volumes')
+    const last = await json(root + '/volumes', { title: '归航卷', summary: '航线重现' })
+    await json(root + '/outlines', { content: '旧版大纲' + '旧计划'.repeat(3000), status: 'current' })
+    await json(root + '/plotlines', { name: '寻找航标', summary: '灯塔失踪' })
+    const stamp = sql.now()
+    sql.run(`INSERT INTO entities (id,project_id,name,type,summary,created_at,updated_at)
+      VALUES (?,?,'林雾','character','守灯人',?,?)`, sql.id(), id, stamp, stamp)
+    const prose = '原文标记' + '海上起风了。'.repeat(510)
+    for (let i = 0; i < count; i++) {
+      const chapter = sql.id()
+      sql.run(`INSERT INTO chapters (id,project_id,title,position,content,summary,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,?)`, chapter, id, '航程' + (i + 1), i, prose, '发现灯塔\n' + '航向转变'.repeat(25), stamp, stamp)
+      sql.run('INSERT INTO chapter_volume_bindings VALUES (?,?,?)', chapter, i < count / 2 ? first.id : last.id, i)
+      // A large discarded fact list used to exhaust the budget in task.context alone.
+      sql.run(`INSERT INTO story_facts (id,project_id,subject,predicate,value,created_at,updated_at)
+        VALUES (?,?,'航海日志','记载',?,?,?)`, sql.id(), id, '冗余事实'.repeat(650), stamp, stamp)
+    }
+    expect((await json(root)).metrics.characters).toBeGreaterThan(count === 80 ? 240000 : 1000000)
+    const prompts: string[] = []
+    mockGateway(prompt => {
+      prompts.push(prompt)
+      const input = JSON.parse(prompt)
+      if (input.criteria) return { checks: input.criteria.map((name: string) => ({ name, status: 'pass', detail: '符合', evidenceIds: [] })) }
+      return { kind: 'outline', text: '新版大纲', evidenceIds: [] }
+    })
+    const result = await json('/api/ai/generate', { projectId: id, task: 'outline', prompt: '重新生成大纲' })
+    expect(result.executionStatus, result.message).toBe('candidate')
+    expect(result.output).toBe('新版大纲')
+    expect(result.verification.status).toBe('pass')
+    const run = getRun(result.runId)
+    expect(run.stopReason).toBe('artifact_ready')
+    expect(run.budget.maxTokens).toBeGreaterThanOrEqual(100000)
+    expect(run.steps.some(step => step.observation.error?.code === 'BUDGET_EXHAUSTED')).toBe(false)
+    expect(prompts).toHaveLength(2)
+    for (const prompt of prompts) {
+      expect(estimateTokens(prompt)).toBeLessThanOrEqual(8000)
+      expect(prompt).not.toMatch(/原文标记|冗余事实/)
+      const { context } = JSON.parse(prompt)
+      for (const text of ['旧版大纲', '寻找航标', '守灯人', '1000000', '归航卷', '航线重现', '航程1：发现灯塔', '航程' + count])
+        expect(context).toContain(text)
+    }
+  })
+
+  it('trims optional planning context without fetching prose for a chapter with no summary', async () => {
+    const { projectId, root } = await project()
+    const content = '原文标记，海上起风了。'.repeat(500)
+    const chapter = await json(root + '/chapters', { title: '离港', content })
+    await json(root + '/outlines', { content: '远航'.repeat(1000), status: 'current' })
+    const input = { projectId, chapterId: chapter.id, chapterContent: content, task: 'chapter_outline',
+      prompt: '规划本章离港情节', budget: { contextTokens: 1600, maxOutputTokens: 400 } }
+    const preview = await json('/api/ai/context', input)
+    expect(preview.report.trimmed).toContainEqual(expect.objectContaining({ id: 'book-outline' }))
+    expect(JSON.stringify(preview)).not.toContain('原文标记')
+    mockGateway(prompt => {
+      const request = JSON.parse(prompt)
+      expect(prompt).not.toContain('原文标记')
+      expect(request.context).toContain('离港')
+      expect(request.context).toContain('wordGoal')
+      if (request.criteria) return { checks: request.criteria.map((name: string) => ({ name, status: 'pass', detail: '符合', evidenceIds: [] })) }
+      return { kind: 'chapter_outline', text: '乘船离港', evidenceIds: [] }
+    })
+    const result = await json('/api/ai/generate', input)
+    expect(result.executionStatus, result.message).toBe('candidate')
+    expect(result.contextReport).toEqual(preview.report)
+  })
+
+  it('rejects an outline if a chapter summary used in the digest changes during generation', async () => {
+    const { projectId, root } = await project()
+    const chapter = await json(root + '/chapters', { title: '归航', summary: '信件丢失' })
+    mockGateway(prompt => {
+      expect(prompt).toContain('信件丢失')
+      sql.run('UPDATE chapters SET summary=? WHERE id=?', '信件找回', chapter.id)
+      return { kind: 'outline', text: '继续寻找信件', evidenceIds: [] }
+    })
+    const result = await json('/api/ai/generate', { projectId, operation: 'outline', goal: '重新生成大纲' })
+    expect(result.executionStatus).toBe('pending')
+    expect(result.verification.program).toContainEqual(expect.objectContaining({
+      name: 'evidence_format_and_version', status: 'fail',
+    }))
   })
 
   it('keeps pending, malformed, empty and unverified results out of the editor', async () => {
