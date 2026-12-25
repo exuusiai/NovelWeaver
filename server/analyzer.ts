@@ -31,13 +31,13 @@ const relationSchema = z.object({
   sentiment: z.enum(['positive', 'neutral', 'mixed', 'negative']).default('neutral'),
   strength: z.number().min(0).max(100).default(50), evidence: z.string().default(''),
 })
-const batchSchema = z.object({ entities: z.array(entitySchema).default([]), events: z.array(eventSchema).default([]), relations: z.array(relationSchema).default([]) })
+const batchSchema = z.object({ entities: z.array(entitySchema), events: z.array(eventSchema), relations: z.array(relationSchema).default([]) })
 const plotSchema = z.object({ plotlines: z.array(z.object({
   name: z.string().min(1),
   type: z.enum(['main', 'subplot', 'character', 'mystery', 'romance']).default('subplot'),
   summary: z.string().default(''),
   eventTitles: z.array(z.string()).default([]),
-})).default([]) })
+})) })
 
 export type AnalysisEntity = z.infer<typeof entitySchema>
 export type AnalysisEvent = z.infer<typeof eventSchema>

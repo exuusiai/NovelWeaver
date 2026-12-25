@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { sql } from './db.ts'
+import { memoryScope, visibilityReason } from './provenance.ts'
 import { parseModelJson } from './analyzer.ts'
 import { structuredCompletion } from './ai.ts'
 
@@ -21,7 +22,7 @@ export function precheckChapter(chapterId: string): PrecheckIssue[] {
   if (!chapter.summary) issues.push({ category: 'structure', severity: 'medium', title: '本章缺少摘要', description: '摘要会进入后续章节的检索与上下文，缺失会降低跨章连续性。' })
   const length = chapter.content.replace(/\s/g, '').length
   if (length > 0 && length < 180) issues.push({ category: 'structure', severity: 'low', title: '正文较短', description: '可能是未完成草稿；生成前建议先确认本章目标。' })
-  if (chapter.status === 'planned' && !sql.get('SELECT id FROM chapter_outlines WHERE chapter_id = ?', chapterId)) {
+  if (chapter.status === 'planned' && !sql.get('SELECT chapter_id FROM chapter_outlines WHERE chapter_id = ? AND LENGTH(TRIM(content)) > 0', chapterId)) {
     issues.push({ category: 'structure', severity: 'low', title: '规划章还没有细纲', description: '可以先在写作台让 Agent 生成章节细纲，再进入正文。' })
   }
   const events = sql.all<{ id: string; title: string; story_time: string; participants: string }>('SELECT id, title, story_time, participants FROM events WHERE chapter_id = ?', chapterId)
@@ -37,14 +38,23 @@ export function precheckChapter(chapterId: string): PrecheckIssue[] {
 
 // 候选事实差异提取器：与既有正史或同口径候选冲突的事实不改写任何数据，
 // 只生成审查项交给作者裁决（架构预留边界 5 的落地）。
-// 兼容判定：值完全一致或互相包含视为口径细化，不算冲突。
+// Exact normalized equality is decidable. Containment requires semantic review;
+// negation, changed objects and story-time intervals never imply compatibility.
 const normalizeValue = (value: string) => value.trim().replace(/\s+/g, '').replace(/[。.!！?？~～]+$/, '')
-
-function valuesCompatible(a: string, b: string) {
-  const left = normalizeValue(a)
-  const right = normalizeValue(b)
-  if (!left || !right) return true
-  return left === right || left.includes(right) || right.includes(left)
+export function compareFactValues(a: string, b: string): 'equal' | 'different' | 'needs_review' {
+  const left = normalizeValue(a); const right = normalizeValue(b)
+  if (!left || !right) return 'needs_review'
+  if (left === right) return 'equal'
+  if (/(不|未|没|无|非|否|从未|不再)/.test(left) !== /(不|未|没|无|非|否|从未|不再)/.test(right)) return 'different'
+  return left.includes(right) || right.includes(left) ? 'needs_review' : 'different'
+}
+function sameFactScope(a: {id:string}, b: {id:string}) {
+  const left=memoryScope('fact',a.id);const right=memoryScope('fact',b.id)
+  if ((left.audience??'world')!==(right.audience??'world') || left.holderId!==right.holderId) return false
+  if (left.entityIds?.length && right.entityIds?.length && !left.entityIds.some(id=>right.entityIds!.includes(id))) return false
+  if (left.validToTick!==undefined && right.validFromTick!==undefined && left.validToTick<right.validFromTick) return false
+  if (right.validToTick!==undefined && left.validFromTick!==undefined && right.validToTick<left.validFromTick) return false
+  return true
 }
 
 function factConflicts(projectId: string): Array<{ category: string; severity: string; title: string; description: string; evidence: string[]; groupKey?: string }> {
@@ -53,6 +63,7 @@ function factConflicts(projectId: string): Array<{ category: string; severity: s
      LEFT JOIN chapters c ON c.id = f.source_chapter_id WHERE f.project_id = ?`, projectId)
   const groups = new Map<string, typeof rows>()
   for (const row of rows) {
+    if (visibilityReason(projectId,'fact',row.id,{audience:'author'})) continue
     const key = `${normalizeValue(row.subject)}|${normalizeValue(row.predicate)}`
     const group = groups.get(key)
     if (group) group.push(row)
@@ -66,9 +77,9 @@ function factConflicts(projectId: string): Array<{ category: string; severity: s
     const candidates = group.filter((row) => row.canon_status === 'candidate')
     for (const candidate of candidates) {
       for (const established of canon) {
-        if (valuesCompatible(candidate.value, established.value)) continue
+        if (!sameFactScope(candidate,established) || compareFactValues(candidate.value, established.value)==='equal') continue
         issues.push({
-          category: 'fact-conflict', severity: 'high',
+          category: compareFactValues(candidate.value,established.value)==='needs_review'?'fact-support-pending':'fact-conflict', severity: 'high',
           title: `候选事实与正史冲突：${candidate.subject}·${candidate.predicate}`,
           description: `正史记载「${established.value}」（来源：${established.chapter_title || '全局资料'}），新候选为「${candidate.value}」（来源：${candidate.chapter_title || '全局资料'}）。候选不会自动改写正史；请确认候选（覆盖口径）或废弃候选。`,
           evidence: [candidate.id, established.id],
@@ -78,9 +89,9 @@ function factConflicts(projectId: string): Array<{ category: string; severity: s
     if (canon.length) continue
     for (let i = 0; i < candidates.length; i += 1) {
       for (let j = i + 1; j < candidates.length; j += 1) {
-        if (valuesCompatible(candidates[i].value, candidates[j].value)) continue
+        if (!sameFactScope(candidates[i],candidates[j]) || compareFactValues(candidates[i].value, candidates[j].value)==='equal') continue
         issues.push({
-          category: 'fact-conflict', severity: 'medium',
+          category: compareFactValues(candidates[i].value,candidates[j].value)==='needs_review'?'fact-support-pending':'fact-conflict', severity: 'medium',
           title: `候选事实相互分歧：${candidates[i].subject}·${candidates[i].predicate}`,
           description: `「${candidates[i].value}」（来源：${candidates[i].chapter_title || '全局资料'}）与「${candidates[j].value}」（来源：${candidates[j].chapter_title || '全局资料'}）不一致。可能是不同时间点的状态变化，也可能是提取噪声，请确认当前有效口径。`,
           evidence: [candidates[i].id, candidates[j].id],
@@ -115,7 +126,7 @@ export function runReview(projectId: string) {
   // 指纹：同指纹的 ignored/resolved 项代表作者已做过决定——不重复提醒；
   // 证据集合变化（新事件/新冲突）会产生新指纹，重新提醒。
   const fingerprintOf = (issue: { category: string; groupKey?: string; evidence: string[]; title: string }) => {
-    if (issue.groupKey) return `${issue.category}|${issue.groupKey}`
+    if (issue.groupKey) return `${issue.category}|${issue.groupKey}|${[...issue.evidence].sort().join(',')}`
     const subject = (issue.title.match(/[《“"]([^《》”"]+)/)?.[1] || issue.title).replace(/\s+/g, '')
     const evidenceKey = [...issue.evidence].sort().join(',')
     return `${issue.category}|${subject}|${evidenceKey.slice(0, 120)}`
@@ -135,7 +146,7 @@ export function runReview(projectId: string) {
       ...group[0],
       title: `${group[0].title.split('：')[0].replace(/[《“][^》”]*[》”]/, '×N').trim()} 等 ${group.length} 项`,
       description: `${group[0].description}\n\n同类条目 ${group.length} 条，样例：${samples}${group.length > 5 ? '……' : ''}。\n【聚合模式】这一类是批量性的机械缺口，建议在对应模块统一处理，而不是逐条裁决。`,
-      evidence: group.flatMap((issue) => issue.evidence).slice(0, 40),
+      evidence: group.flatMap((issue) => issue.evidence),
       groupKey: key,
     })
   }
@@ -170,7 +181,7 @@ const auditSchema = z.object({
   })).default([]),
 })
 
-export async function selfAuditReviews(projectId: string) {
+export async function selfAuditReviews(projectId: string, signal?: AbortSignal) {
   const open = sql.all<{ id: string; category: string; severity: string; title: string; description: string; evidence: string }>(
     "SELECT id, category, severity, title, description, evidence FROM reviews WHERE project_id = ? AND status = 'open' AND ai_suggestion = '' ORDER BY CASE severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, created_at LIMIT 24", projectId)
   if (!open.length) return { audited: 0, remaining: 0 }
@@ -194,16 +205,19 @@ rationale 用一句话说明依据；action 写"作者只需做什么"（如"在
   const prompt = `项目待处理审查项如下：\n${digest}\n\n返回 {"verdicts":[{"id":"对应id","verdict":"auto_resolve|suggest_ignore|needs_human","rationale":"一句依据","action":"作者只需做什么"}]}`
   let parsed: z.infer<typeof auditSchema>
   try {
-    parsed = auditSchema.parse(parseModelJson(await structuredCompletion(system, prompt)))
+    parsed = auditSchema.parse(parseModelJson(await structuredCompletion(system, prompt, { signal })))
   } catch (error) {
     throw Object.assign(new Error(`AI 预审失败：${(error as Error).message}`), { status: 502 })
   }
+  signal?.throwIfAborted()
   let audited = 0
   for (const verdict of parsed.verdicts) {
     if (!open.some((issue) => issue.id === verdict.id)) continue
-    sql.run("UPDATE reviews SET ai_suggestion = ? WHERE id = ?", JSON.stringify({ verdict: verdict.verdict, rationale: verdict.rationale, action: verdict.action }), verdict.id)
-    audited += 1
+    const issue = open.find(row => row.id === verdict.id)!
+    const decision = issue.category.startsWith('fact-') ? 'needs_human' : verdict.verdict
+    audited += sql.run("UPDATE reviews SET ai_suggestion = ? WHERE id = ? AND status='open' AND ai_suggestion=''", JSON.stringify({ verdict: decision, rationale: verdict.rationale, action: verdict.action }), verdict.id).changes
   }
   const remaining = sql.get<{ n: number }>("SELECT COUNT(*) n FROM reviews WHERE project_id = ? AND status = 'open' AND ai_suggestion = ''", projectId)?.n ?? 0
+  if (!audited && remaining) throw Object.assign(new Error('模型未返回匹配审查项的有效建议，请重试。'), { status: 502 })
   return { audited, remaining }
 }

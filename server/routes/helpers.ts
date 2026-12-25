@@ -7,7 +7,7 @@ export const asyncRoute = (handler: (req: express.Request, res: express.Response
 
 export function decodeRow<T extends Record<string, unknown>>(row: T) {
   const output: Record<string, unknown> = { ...row }
-  for (const key of ['data', 'participants', 'knowledge', 'evidence', 'diagnostics', 'details', 'result', 'snapshot', 'payload', 'metrics', 'disagreements', 'chapters']) {
+  for (const key of ['data', 'participants', 'knowledge', 'evidence', 'diagnostics', 'details', 'result', 'snapshot', 'payload', 'metrics', 'disagreements', 'chapters', 'ai_suggestion']) {
     if (typeof output[key] === 'string') {
       try { output[key] = JSON.parse(output[key] as string) } catch { /* retain raw value */ }
     }
@@ -63,6 +63,8 @@ export function removeStalePlannedChapter(chapterId: string) {
 }
 
 export function rebuildChapterMemory(projectId: string, chapterId: string, title: string, content: string, summary: string) {
+  // Every caller (editor, restore and Harness commit) gets the same invalidation.
+  sql.run("UPDATE source_bindings SET validity='stale' WHERE chapter_id=? AND source_revision != (SELECT revision FROM chapters WHERE id=?)", chapterId, chapterId)
   const old = sql.all<{ id: string }>('SELECT id FROM memory_chunks WHERE source_type = ? AND source_id = ?', 'chapter', chapterId)
   old.forEach(({ id }) => sql.run('DELETE FROM memory_fts WHERE id = ?', id))
   sql.run('DELETE FROM memory_chunks WHERE source_type = ? AND source_id = ?', 'chapter', chapterId)
@@ -97,6 +99,7 @@ export function bindChapterToVolume(projectId: string, chapterId: string, volume
   const order = (sql.get<{ max: number }>('SELECT COALESCE(MAX(order_index), -1) max FROM chapter_volume_bindings WHERE volume_id=?', target)?.max ?? -1) + 1
   sql.run(`INSERT INTO chapter_volume_bindings (chapter_id, volume_id, order_index) VALUES (?, ?, ?)
     ON CONFLICT(chapter_id) DO UPDATE SET volume_id=excluded.volume_id, order_index=excluded.order_index`, chapterId, target, order)
+  sql.run('UPDATE story_beats SET volume_id=? WHERE project_id=? AND chapter_id=?', target, projectId, chapterId)
 }
 
 export function chapterSelect(where: string) {
@@ -168,4 +171,10 @@ export function refreshEntityMemory(entityId: string) {
   const old = sql.all<{ id: string }>('SELECT id FROM memory_chunks WHERE source_type = ? AND source_id = ?', 'entity', entityId)
   old.forEach(({ id }) => sql.run('DELETE FROM memory_fts WHERE id = ?', id)); sql.run('DELETE FROM memory_chunks WHERE source_type = ? AND source_id = ?', 'entity', entityId)
   sql.addMemory(entity.project_id, 'entity', entityId, `${entity.name}：${entity.summary}\n${entity.data}`, entity.summary, `${entity.name} ${entity.type}`)
+}
+
+export function disconnectSignal(res: express.Response) {
+  const controller = new AbortController()
+  res.once('close', () => { if (!res.writableEnded) controller.abort() })
+  return controller.signal
 }

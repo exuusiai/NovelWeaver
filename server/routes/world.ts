@@ -8,6 +8,11 @@ export const worldRouter = Router()
 
 worldRouter.get('/api/projects/:projectId/entities', (req, res) => {
   requireProject(req.params.projectId)
+  if (req.query.starter === '1') {
+    return res.json(sql.all(`SELECT id, name, summary FROM entities
+      WHERE project_id=? AND json_valid(data) AND json_extract(data,'$.source')='one-click'
+      ORDER BY created_at DESC LIMIT 12`, req.params.projectId))
+  }
   const type = typeof req.query.type === 'string' ? req.query.type : ''
   const rows = type ? sql.all<Record<string, unknown>>('SELECT * FROM entities WHERE project_id = ? AND type = ? ORDER BY name', req.params.projectId, type)
     : sql.all<Record<string, unknown>>('SELECT * FROM entities WHERE project_id = ? ORDER BY type, name', req.params.projectId)
@@ -48,7 +53,9 @@ worldRouter.post('/api/projects/:projectId/entities', (req, res) => {
 worldRouter.patch('/api/entities/:entityId', (req, res) => {
   const current = sql.get<Record<string, unknown>>('SELECT * FROM entities WHERE id = ?', req.params.entityId)
   if (!current) return res.status(404).json({ error: '设定不存在。' })
-  const body = z.object({ type: z.string().optional(), name: z.string().optional(), summary: z.string().optional(), data: z.record(z.string(), z.unknown()).optional(), canonStatus: z.string().optional(), confidence: z.number().min(0).max(1).optional() }).parse(req.body)
+  const body = z.object({ expectedUpdatedAt: z.string().optional(), type: z.string().optional(), name: z.string().optional(), summary: z.string().optional(), data: z.record(z.string(), z.unknown()).optional(), canonStatus: z.string().optional(), confidence: z.number().min(0).max(1).optional() }).parse(req.body)
+  if (body.expectedUpdatedAt && body.expectedUpdatedAt !== current.updated_at)
+    return res.status(409).json({ error: '设定已修改，请刷新后检查最新内容。' })
   sql.run(`UPDATE entities SET type=?, name=?, summary=?, data=?, canon_status=?, confidence=?, updated_at=? WHERE id=?`,
     body.type ?? current.type, body.name ?? current.name, body.summary ?? current.summary,
     body.data ? JSON.stringify(body.data) : current.data, body.canonStatus ?? current.canon_status,
@@ -126,7 +133,7 @@ worldRouter.post('/api/entities/:entityId/split', (req, res) => {
   db.transaction(() => {
     sql.run('UPDATE entities SET data=?, updated_at=? WHERE id=?', JSON.stringify(data), stamp, req.params.entityId)
     sql.run('INSERT INTO entities VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', newId, current.project_id, body.type || current.type, body.name, body.summary, JSON.stringify({ aliases: body.aliases, source: 'user-correction' }), 'canon', 1, current.source_chapter_id || null, stamp, stamp)
-    if (body.linkAsIdentity) sql.run('INSERT INTO relations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', sql.id(), current.project_id, req.params.entityId, newId, 'same_person', '同一人的不同身份', 'neutral', 100, '', '', stamp)
+    if (body.linkAsIdentity) sql.run('INSERT INTO relations (id,project_id,from_entity_id,to_entity_id,type,label,sentiment,strength,valid_from,valid_to,created_at,canon_status,evidence,updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', sql.id(), current.project_id, req.params.entityId, newId, 'same_person', '同一人的不同身份', 'neutral', 100, '', '', stamp, 'canon', '作者拆分', stamp)
     refreshEntityMemory(req.params.entityId); refreshEntityMemory(newId)
   })()
   res.status(201).json({ entity: decodeRow(snapshotEntity(newId)!), editId })
@@ -141,10 +148,13 @@ worldRouter.post('/api/entity-edits/:editId/undo', (req, res) => {
     if (edit.action === 'merge' && snapshot.entities) {
       const ids = snapshot.entities.map((entity) => String(entity.id)); ids.forEach((id) => { sql.run('DELETE FROM relations WHERE from_entity_id=? OR to_entity_id=?', id, id); sql.run('DELETE FROM entities WHERE id=?', id) })
       snapshot.entities.forEach((entity) => sql.run('INSERT INTO entities VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', entity.id, entity.project_id, entity.type, entity.name, entity.summary, entity.data, entity.canon_status, entity.confidence, entity.source_chapter_id, entity.created_at, entity.updated_at))
-      snapshot.relations?.forEach((relation) => sql.run('INSERT INTO relations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', relation.id, relation.project_id, relation.from_entity_id, relation.to_entity_id, relation.type, relation.label, relation.sentiment, relation.strength, relation.valid_from, relation.valid_to, relation.created_at))
+      snapshot.relations?.forEach((relation) => sql.run('INSERT INTO relations (id,project_id,from_entity_id,to_entity_id,type,label,sentiment,strength,valid_from,valid_to,created_at,canon_status,evidence,updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', relation.id, relation.project_id, relation.from_entity_id, relation.to_entity_id, relation.type, relation.label, relation.sentiment, relation.strength, relation.valid_from, relation.valid_to, relation.created_at, relation.canon_status ?? 'candidate', relation.evidence ?? '', relation.updated_at ?? ''))
       ids.forEach(refreshEntityMemory)
     } else if (edit.action === 'split' && snapshot.entity) {
-      payload.createdIds?.forEach((id) => { sql.run('DELETE FROM relations WHERE from_entity_id=? OR to_entity_id=?', id, id); sql.run('DELETE FROM entities WHERE id=?', id) }); const entity = snapshot.entity
+      payload.createdIds?.forEach((id) => {
+        sql.run("DELETE FROM memory_fts WHERE id IN (SELECT id FROM memory_chunks WHERE source_type='entity' AND source_id=?)", id)
+        sql.run("DELETE FROM memory_chunks WHERE source_type='entity' AND source_id=?", id)
+        sql.run('DELETE FROM relations WHERE from_entity_id=? OR to_entity_id=?', id, id); sql.run('DELETE FROM entities WHERE id=?', id) }); const entity = snapshot.entity
       sql.run('UPDATE entities SET type=?, name=?, summary=?, data=?, canon_status=?, confidence=?, source_chapter_id=?, updated_at=? WHERE id=?', entity.type, entity.name, entity.summary, entity.data, entity.canon_status, entity.confidence, entity.source_chapter_id, entity.updated_at, entity.id); refreshEntityMemory(String(entity.id))
     } else if (edit.action === 'rename' && snapshot.entity) {
       // 字段级撤销：重命名只影响 name 与别名——之后作者保存的年龄/经历等字段

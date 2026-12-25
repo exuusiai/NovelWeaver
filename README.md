@@ -1,172 +1,163 @@
 <h1 align="center">NovelWeaver</h1>
 
 <p align="center">
-  <b>本地优先的长篇小说创作 Agent 工作台 · A Local-First AI Workbench for Long-Form Novel Writing</b>
+  <b>本地优先的长篇叙事创作 Agent 工作台 · A Local-First AI Workbench for Long-Form Novels, Screenplays &amp; Game Scripts</b>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/React-19-149eca" alt="React 19" />
   <img src="https://img.shields.io/badge/Express-5-000000" alt="Express 5" />
-  <img src="https://img.shields.io/badge/SQLite-FTS5%20trigram-003b57" alt="SQLite FTS5" />
+  <img src="https://img.shields.io/badge/SQLite-FTS5%20%2B%20HippoRAG%20PPR-003b57" alt="SQLite FTS5 + HippoRAG PPR" />
   <img src="https://img.shields.io/badge/TypeScript-strict-3178c6" alt="TypeScript" />
-  <img src="https://img.shields.io/badge/tests-72%20passed-2ea44f" alt="tests" />
+  <img src="https://img.shields.io/badge/tests-264%20passed-2ea44f" alt="tests" />
   <img src="https://img.shields.io/badge/CI-GitHub%20Actions-2088ff" alt="ci" />
   <img src="https://img.shields.io/badge/%E8%AF%84%E6%B5%8B-%E5%9F%BA%E7%BA%BF%2B%E5%9B%9E%E5%BD%92%E9%97%A8-8b5cf6" alt="eval" />
 </p>
 
-## 🎬 使用演示
+---
 
-[![NovelWeaver 使用演示：设定、关系图、证据检索与写作工作台](docs/demo/preview.gif)](https://github.com/exuusiai/NovelWeaver/releases/tag/demo-2026-10-16)
+## ⚡ 项目定位
 
-**[观看 / 下载完整演示（1 分 37 秒 · 1080p · 中文字幕）](https://github.com/exuusiai/NovelWeaver/releases/download/demo-2026-10-16/NovelWeaver-demo-2026-10-16.mp4)** · [演示发布页](https://github.com/exuusiai/NovelWeaver/releases/tag/demo-2026-10-16) · [录制说明](docs/demo-script.md)
+**NovelWeaver** 面向需要长期连载与严密结构的长篇创作者，覆盖三大长篇文本体裁：
+- **长篇小说 / 百万字网文**：分卷 → 章节 → 场景节拍；人物弧线、跨章伏笔回收与设定零吃书
+- **长篇影视剧本**：幕 → 序列 → 场次；强制符合中国影视行业标准格式（`场X. 内/外 地点 时间`、`△` 首次出场、纯视听动作、`O.S./V.O.`、对白块）
+- **长篇游戏文案（RPG / AVG / 视觉小说）**：主线章 → 任务节点 → 分支对话树；强制包含 `# 场景ID`、`[演出：背景/BGM/立绘]`、`[旁白]`、条件分支、好感/状态变量变动与节点跳转
 
-以原创示例《雾港纪事》实录：项目总览 → 世界设定 → 关系图谱 → 剧情工程 → 证据检索 → 生成依据预览 → 采纳与撤销 → 连续性审查 → 稿件导出。视频使用**本地规则模式**，生成部分为固定短文本演示；接入模型 API 后可生成完整创作内容。
-
-## ⚡ 概览
-
-> 你只需要：导入一份文稿（或从零开始构思），用自然语言描述这一章想写什么。
+> 核心理念：**已写出的事实 ≠ 作者后续计划 ≠ 读者实际看到的理解**。
 >
-> NovelWeaver 会返回：**带证据引用的可追溯草稿**、一个随写作演进的**结构化正史数据库**，以及一套**每次提交都在跑的质量回归门**——而不是一段看起来能用、却无法验证的文本。
+> NovelWeaver 不是一个“一次性吐出一段看起来能用、却很快吃书剧透”的聊天框，而是一套 **Super Agent 双层调度 + Writer–Reader 双视角物理隔离 Harness + 四层百万字级记忆引擎 + 四级递归大纲流水线** 的完整本地优先创作工作台。
 
-- **本地优先**：全部创作数据存于本地 SQLite，无 Key 也能离线运行完整链路；API Key 刻意不持久化
-- **可追溯**：AI 产出永远只是候选，正史必须由作者显式确认；每个事实结论都挂着 `[Rn]` 证据引用，悬停即见原文
-- **可度量**：检索、提取、审查、生成四条评测线全部金标准 + 基线锁定 + 回归门，指标劣化超过 2pp 测试即失败
+---
 
-## 🔄 创作工作流
+## ✨ 核心特性
 
-1. **导入建库**：TXT / Markdown / DOCX / EPUB / PDF → 预览-提交两阶段导入（可合并/拆分/改标题）→ 章节切分与分块索引
-2. **结构化分析**：模型抽取人物、地点、事件、关系、剧情线 → 经 zod 校验与多层 JSON 修复进入候选池，证据覆盖率与幻觉风险规则量化
-3. **上下文记忆**：分层记忆检索（词法/向量门控）+ 全书宏观记忆 + 人物状态推演 → 按 token 预算组装上下文快照
-4. **剧情推演**：全书大纲版本管理 → 一键拆分剧情线/分卷/逐章细纲 → 事件时间轴与伏笔生命周期跟踪
-5. **生成与采纳**：流式生成多版本并排对比 → 采纳即自动保存并做预检前后对比 → 连续性审查与事实冲突裁决
-6. **导出归档**：TXT / Markdown / DOCX / EPUB 稿件 + 全量 JSON 备份
+### 1. 三段式心流创作工作台（选定 → 初始化 → 沉浸创作）
+- **书架首页与书脊展开**：进入工作台即见精致书封项目书架与「+ 创作新项目」卡片；点击原地平滑展开为左右分栏初始化微画布（左侧设定体裁、书名、目标总字数、预计卷/章规模、题材标签与灵感；右侧实时渲染 **Live Blueprint 骨架缩略图**）。
+- **锚点塌缩与交错入场**：确认创建后，设定卡片平滑塌缩并吸附至侧边栏左上角成为「项目书脊锚点」（与「返回创作首页」合一），工作台主画布与工具栏按序就位。
+- **把版面还给正文**：写作台默认折叠章节属性、摘要与细纲单行条（正文纵向占比 **77%–86%**），支持四档布局预设、拖拽分栏分隔条、**一键禅模式（Zen Mode）** 与 **划词上下文悬浮胶囊栏**（选中即唤起 `[扩写]` `[调节奏]` `[核对设定]` `[局部改稿]`）。
+- **跨页后台持续生成**：全局任务上下文托管所有长耗时生成，切换页面不中断，左侧导航栏自动显示**运转中转圈特效**与**后台完成小蓝点**，随时可「暂停并重新编辑」。
+- **内置 4 步交互式新手教程**：首次访问自动引导，顶栏可随时重看。
 
-## 📸 界面预览
+### 2. Super Agent 双层架构 + Writer–Reader 双视角 Harness
+- **Layer 1 导演调度层**：默认接入低延迟 `DeepSeek-V4.1-Flash (1214)`，并行派发只读取证（粗到细检索 + HippoRAG 多跳 + 双时序事实 + 伏笔台账 + 上场读者快照，耗时 `< 10ms`），Token-by-Token 真流式推送正文。
+- **信息物理分层**：Writer 上下文强制切分为 `CAN_WRITE`（可直接写进正文）、`SECRET_CONSTRAINTS`（只能暗中影响潜台词与动作，严禁说破）与 `TARGET_READER_EFFECT`（希望读者注意/怀疑/禁知什么）。
+- **物理隔离盲测读者（Blind Reader）**：代码级隔离——盲测读者**只能读取已接受历史正文 + 上场读者认知快照 + 当前候选正文**，绝不接触作者秘密或后续大纲，诚实输出新知、怀疑、记住的线索、开放问题与 4 维情绪指标（好奇 / 紧张 / 惊讶 / 困惑）。
+- **双级失败回路 & 原子提交**：
+  - **Exit 1（定向局部重写）**：初检发现秘密直说/体裁违规，或盲测读者提示太弱/泄密/困惑 → 定向重写当前场；
+  - **Exit 2（回退故事线）**：连续重写仍目标冲突 → 提示作者回到大纲调整信息揭示顺序；
+  - **原子提交 + 后台整理**：通过后在单 SQLite 事务内同步更新正文、章节历史、检索块、读者快照、伏笔证据链与节拍状态，并异步触发 `Sleep Consolidation` 零阻塞更新分层摘要与内存图缓存。
 
-| | |
-|---|---|
-| ![仪表盘](docs/screenshots/dashboard.png) | ![写作台](docs/screenshots/writing-studio.png) |
-| **项目总览**：进度、写作统计、采纳率、Token 校准 | **三栏写作台**：正文 · 细纲 · 创作 Agent（上下文报告 + 生成前预检） |
-| ![世界设定](docs/screenshots/world-bible.png) | ![剧情板](docs/screenshots/plot-board.png) |
-| **世界设定**：八类实体档案、候选/正史状态流转 | **剧情板**：全书大纲版本、剧情线、事件时间轴、伏笔生命周期 |
-| ![关系图谱](docs/screenshots/story-graph.png) | ![分析中心](docs/screenshots/analysis-center.png) |
-| **关系图谱**：人物/势力/地点/事件因果/伏笔网络，家族分簇着色 | **分析中心**：分批分析任务、证据覆盖率、幻觉风险、二次复核 |
+### 3. 四级递归大纲流水线 & 严格 JSON 体裁渲染
+- **统一「大纲与故事线」中心**：彻底打通 **`全书总大纲 → 分卷细纲 → 逐章细纲 → 单章/全书正文`** 四级工作流：
+  - 五步创作向导支持「AI 下方流式输出 → 审阅 → 点击『↑ 采纳填入上方输入框』」；
+  - 多卷拆分采用真正的**两阶段多调用架构**（1 次全书分卷调用 + 每卷独立并发逐章拆分调用），杜绝一次性吐几十章导致的截断与校验失败；
+  - 支持 **一键生成全书正文**（启动前弹出 Token 与耗时风险确认窗，支持仅生成空白章、极速/双视角模式与中途暂停保留已完成章节）；
+  - 内置 **分步剧情工坊**（专用结构化方向推演接口，3 秒内给出 3 套结构化剧情方向卡）。
+- **剧本 & 游戏文案严格 JSON 约束渲染**：
+  - 影视剧本与游戏文案由模型输出受 Zod 严格校验的结构化 JSON（失败自动修复一次），再由确定性渲染器输出 100% 行业标准文本，配合 **题材/体裁对齐守卫（`genre-guard`）** 防止题材串台与小说化跑偏。
 
-## ✨ 核心亮点
+### 4. 百万字级四层记忆引擎 & 可复现评测体系
+- **L0 原文证据库**：SQLite WAL + FTS5 trigram 中文子串检索 + 门控向量召回 + UTF-16 精确锚定，原文永不丢失。
+- **L1 双时序知识图谱（Zep / Graphiti 风格）**：`fact_temporal` / `relation_temporal` 维护 `valid_from_tick / valid_to_tick / superseded_by`，新状态关闭旧边而不删除历史，倒叙写作可按时间刻度精准切片。
+- **L2 故事线与 8 阶段伏笔台账**：覆盖 `idea → scheduled → planted → noticed → reinforced → partial_reveal → paid_off → retro_verified`，后台巡检自动预警遗忘伏笔与孤儿伏笔。
+- **L3 读者快照、H-MEM 粗到细金字塔 & 内存 HippoRAG PPR**：在已有 SQLite 实体/关系/事件/段落表之上维护轻量内存稀疏图，10 轮 Personalized PageRank `< 5ms` 实现跨数百章多跳暗线联想召回。
+- **质量回归门**：74 条检索金标准 + 29 条提取 GT + 审查金丝雀 + 20 项 Harness 场景 + 30 项任务适配场景 + 2pp 指标回归门。
 
-### 🧠 上下文记忆系统
+---
 
-生成时模型只看到一份确定性组装的上下文快照——快照质量决定生成质量，因此这里是本项目打磨最深的部分：
+## 📸 历史演示与界面预览
 
-- **混合检索**：SQLite FTS5（trigram 中文子串）+ LIKE 兜底 + bm25 加权 + 实体别名扩展 + 章节距离衰减，全部离线可用
-- **查询形态门控**：对照实验（GLM-Embedding-3，524 块真实语料）表明实体名锚定查询词法胜出、改述查询向量反超，据此实现 either/or 门控——含已知实体名走词法混合，否则走向量语义召回（后台增量回填，未配置/覆盖率不足/接口失败均静默回落词法）。生产回测：改述查询 Recall@8 89% → **100%**
-- **检索降噪**：逐块噪声构成分析定位两类成因（单实体挤占 80%、泛化二字词误抬），IDF 词重加权 + 实体共现加成确定性修复——真实语料 Top-8 疑似噪声率 34% → **20%**、MRR 0.80 → **0.96**，Recall 保持 100%
-- **全书宏观记忆**：卷结构、未回收伏笔、体量进度按结构化数据确定性拼装注入每次生成——超长作品"越写越散"的解药，零幻觉风险
-- **人物状态推演**：由事件序列确定性推演"此刻谁知道什么、在哪"，抑制角色提前知情
-- **token 预算装填**：按优先级装填 10k 预算并输出裁剪报告，写进每条生成记录
+[![NovelWeaver 历史版本演示](docs/demo/preview.gif)](https://github.com/exuusiai/NovelWeaver/releases/tag/demo-2026-10-16)
 
-### 🎭 剧情推演与连续性引擎
+> 以上录屏为早期基础版本演示；当前主干已全面升级至 **V3 三段式心流、Super Agent 双视角 Harness 与三大长篇体裁渲染**。
 
-- **大纲版本管理**：AI 每次修订创建新版本不覆盖原稿，作者确认后设为当前版；一键拆分为剧情线、分卷与逐章细纲（重拆分自动清理空白规划章）
-- **伏笔生命周期**：埋设 → 强化 → 回收状态流转，未回收伏笔进生成前预检，也会注入宏观记忆提醒后续章节
-- **生成前预检**：缺视角、事件缺故事时间、本章伏笔未回收等规则提示——写前发现问题而非事后补救；采纳生成内容后自动做预检前后对比，"这次生成引入了几个新问题"变成即时反馈
-- **连续性审查 + 事实冲突提取器**：规则引擎检查正史状态、时间线、人物参与；候选事实与正史同口径冲突自动进审查队列（高危），作者一键裁决或驳回
-- **关系图谱**：人物关系 / 势力关系 / 地点关联 / 事件因果 / 伏笔网络五种视图；家族分簇着色布局、平行关系扇出、四向锚点布线；双击节点直达原文证据
-
-### 🛡️ AI 幻觉治理：候选-正史工作流
-
-模型提取的实体、事件一律进入 `candidate` 状态，只有作者显式确认才进入正史（霍比特人项目：155 个候选实体，高幻觉风险 **0**）。生成侧按系统提示词的生成契约做接地评测——引用有效率（`[Rn]` 必须指向上下文快照中真实证据）、引用覆盖率、数字接地率（排除列表序号与中文序数）、完整度，前端引用芯片悬停显示证据原文、越界编号直接标注"可疑引用"。无 API Key 时降级为确定性本地规则，**不猜专名、不伪装智能**。
-
-### 📏 可复现的评测体系（本项目的差异化重点）
-
-- **四条评测线**：检索（Recall/MRR/噪声率）· 设定提取（29 条 GT，霍比特人 **100% 召回**）· 审查规则（金丝雀预埋全部违规类型）· 生成接地（引用有效率 **100%**、数字接地率 **100%**）
-- **基线锁定 + 回归门**：`pnpm eval` 出报告，任一指标劣化超过 2pp 测试即失败；`pnpm eval:baseline` 锁新基线
-- **实验驱动决策**：检索门控、降噪方案、重排器取舍均以对照实验报告（`eval/reports/`）为依据——包括一次按门准则回滚的 importance 权重实验
-
-| 指标 | 雾港纪事（种子语料） | 首无（22 万字） | 霍比特人（19 万字） |
-|---|---|---|---|
-| 金标准查询数 | 14 | **40** | **20** |
-| 检索 Recall@8 | 100% | 95% | 100% |
-| 检索 MRR | 0.946 | 0.740 | 0.883 |
-| 章节切分 | — | 26 章 | 20 章，0 空章 |
-| 设定提取 GT 召回 | — | — | **100%（29/29）** |
-| 证据覆盖率 | — | — | **100%** |
-
-> 首无金标准包含大量冷门实体与单证据查询，口径从严；各实验的前后对照与决策依据见 `eval/reports/`。
-
-### 🛠️ 面向长文的工程细节
-
-- **自适应分批分析**：18k 字符分批 → 解析失败对半重试 → 精简字段兜底，配合多层 JSON 修复（`<think>` 剥离 / 代码块提取 / 括号配平 / jsonrepair）
-- **流式生成**：SSE 逐字渲染，最多 3 个版本并排对比、择一采纳（自动剥离 `[R1]` 引用标记）
-- **写作安全网**：停笔 2.5s 自动保存、章节历史版本（50 份可恢复）、每 12h 项目全量快照
-- **模型配置省心**：`/api/model/catalog` 直接拉取网关可用模型列表点选填入，六家服务商预设（DeepSeek / OpenAI / OpenRouter / 智谱 / Ollama 等），Key 可见性切换
-- **⌘K 命令面板**：搜索记忆直达、页面跳转与快捷操作的统一入口
-- **稿件导出**：TXT / Markdown / DOCX（手写 OOXML）/ EPUB（手写最小 EPUB 3 包）
+---
 
 ## 🚀 快速开始
 
-| 前置条件 | 版本 | 说明 |
+| 前置条件 | 版本要求 | 说明 |
 |---|---|---|
-| Node.js | ≥ 22 | 必须 |
-| pnpm | 10.x | 必须（`corepack enable` 或 `npm i -g pnpm`） |
-| OpenAI 兼容 API | — | 可选；无 Key 时全链路离线可跑（确定性本地规则） |
+| Node.js | `22.x`（`>=22 <23`） | 必须（匹配 `better-sqlite3` 原生绑定） |
+| pnpm | `10.x` | 推荐（`corepack enable` 或 `npm i -g pnpm`） |
+| OpenAI 兼容 API | 可选 | 默认适配 DeepSeek（`deepseek-flash` / `deepseek-v4-pro`）及任意 OpenAI 兼容网关 |
 
 ```bash
+# 1. 安装依赖
 pnpm install
-pnpm dev            # http://localhost:5173（API 4300，内置"雾港纪事"演示项目）
-pnpm test           # 72 个单测 / API / 冒烟 / 评测测试
-pnpm eval           # 检索评测报告；pnpm eval:baseline 锁基线
-pnpm eval:extraction  # 霍比特人切分校验 + 提取对照
-pnpm eval:generation  # 生成接地评测（需本地服务与 API 密钥）
-pnpm build && pnpm start   # 生产模式（默认只监听 127.0.0.1）
+
+# 2. 配置本地环境变量（.env 已被 .gitignore 排除，密钥绝不入库）
+cp .env.server.example .env
+# 在 .env 中填入 AI_BASE_URL / AI_API_KEY / AI_MODEL，并设 NOVELWEAVER_OFFLINE=0
+
+# 3. 启动本地开发工作台（前端 http://127.0.0.1:5173，后端 API http://127.0.0.1:4300）
+pnpm dev
+
+# 4. 运行类型检查、全量测试与离线回归门
+pnpm typecheck
+NOVELWEAVER_DATA_DIR=:memory: pnpm test          # 264 passed (4 optional private-corpus tests skipped)
+NOVELWEAVER_DATA_DIR=:memory: NOVELWEAVER_OFFLINE=1 AI_API_KEY= pnpm eval
+pnpm eval:harness                                # 20 项 Harness 离线验收
+pnpm eval:tasks                                  # 30 项任务适配离线验收
+
+# 5. 生产构建与启动（单端口 4300，默认仅监听 127.0.0.1）
+pnpm build && pnpm start
 ```
 
-无 API Key 即可体验导入、检索、规则审查、导出与本地生成；`eval/` 目录包含全部评测资产（金标准、Canary、基线），检索与审查评测不依赖任何外部服务，CI 对每次 push 自动跑完整回归。
+---
 
-## 🏗️ 架构
+## 🏗️ 系统架构速览
 
 ```text
-React 19 + Vite（路由懒加载分包，10 个页面）
-        │ /api（SSE / REST）
+React 19 + Vite（米黄绘图纸 + 深绿墨色工作台 · 全局后台任务上下文）
+        │ /api（REST + 真流式 SSE）
         ▼
-Express 5 ── routes/ 按域拆分：projects · chapters · world · story · ingest · generate · stats
-        │                        helpers（事务/共享逻辑） · analysis-service（任务调度）
+Express 5（按域拆分路由 + v2 Super Agent / 剧本 / 游戏文案 / 一键工作流路由）
+        ├── Layer 1 · Super Agent 导演与调度层（并行取证 · 流式分发 · 双级失败分流）
+        ├── Layer 2 · 专职 Worker 池（Writer / 严格 JSON 剧本与游戏渲染器 / Rule & Genre Guard / 物理隔离 Blind Reader / 后台 Sleep Consolidator）
+        └── 传统核心模块（importer · analyzer · planner 两阶段按卷拆章 · review · exporter · backup）
         ▼
-SQLite + FTS5（WAL、外键级联、双 FTS 表 + 触发器）
-        │
-        ├── importer    TXT/MD/DOCX/EPUB/PDF → 预览-提交两阶段导入 → 分块索引
-        ├── analyzer    模型结构化抽取（zod 校验 + 自适应分批 + JSON 修复）→ 候选池
-        ├── memory      混合检索 + 门控向量召回 + 人物状态推演 + 宏观记忆 + 上下文组装
-        ├── planner     大纲 → 剧情线/分卷/逐章细纲（重拆分时自动清理空白规划章）
-        ├── review      规则连续性审查 + 事实冲突提取 + 单章生成前预检
-        ├── exporter    TXT / MD / DOCX / EPUB
-        └── backup      全量快照 + 保留策略
-
-模型层：OpenAI 兼容网关（模型列表拉取 / usage 采集 / 错误诊断 / 推理模型兼容），无 Key 时降级为确定性本地规则
+本地 SQLite WAL + FTS5 Trigram + 内存 HippoRAG PPR 稀疏图
+  ├── L0 原文证据与版本绑定（chapters · memory_chunks · source_bindings）
+  ├── L1 双时序事实与关系图谱（story_facts · relations · fact_temporal · relation_temporal）
+  ├── L2 故事线节拍与 8 阶段伏笔台账（plotlines · story_beats · foreshadowing · foreshadowing_meta）
+  └── L3 盲测读者认知快照与 H-MEM 分层摘要（reader_snapshots · memory_summaries）
 ```
 
-## 🔑 模型接入
+详细模块职责与数据表设计见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
-两种方式（密钥刻意不持久化，生产请用环境变量）：
+---
 
-1. 设置页"模型网关"：六家服务商预设或自定义兼容接口，填 Base URL 后可一键拉取可用模型列表点选，保存即自动连通性测试；
-2. `.env` 配置 `AI_BASE_URL`、`AI_API_KEY`、`AI_MODEL`（Base URL 只需到 `/v1`），可选 `AI_EMBEDDING_MODEL` 启用向量门控检索。
-
-已在 DeepSeek-V4.1-Flash（含推理模型）上完整验证：20 章全量分析、流式生成、摘要重写与生成接地评测全项 100%。
-
-## 📁 项目结构
+## 📁 目录结构
 
 ```text
-server/            Express 应用（routes/ 按域拆分）+ importer/analyzer/memory/planner/review/exporter/backup
-src/               React 工作台（10 个页面 + 三栏写作台 + 关系图谱）
-eval/              金标准（74 条检索查询）· 提取 GT · 基线 · 回归门 · 审查金丝雀 · 生成接地评测 · 对照实验报告
-docs/              架构说明与界面截图
-.data/             SQLite 数据库与备份（gitignore）
+server/
+  ├── index.ts                 Express 应用入口与路由装配
+  ├── db.ts                    SQLite Schema、伴生扩展表、FTS5 触发器与演示种子
+  ├── ai.ts                    OpenAI 兼容网关（真流式 SSE、模型分级、自动截断重试）
+  ├── formats.ts               三大长篇体裁规范（novel / screenplay / game_script）
+  ├── format-renderers.ts      影视剧本 & 游戏文案 Zod 严格 JSON Schema 与确定性渲染器
+  ├── script-writer.ts         结构化剧本/游戏文案生成与自动修复循环
+  ├── genre-guard.ts           体裁与题材对齐契约守卫
+  ├── memory.ts                词法混合 + 门控向量检索 + 上下文组装
+  ├── memory-graph.ts          HippoRAG PPR 多跳检索 + Zep 双时序 + H-MEM 粗到细 + 伏笔巡检
+  ├── planner.ts               两阶段多调用大纲拆分（全书→分卷→按卷并发逐章）
+  ├── one-click.ts             一键初始化世界观、故事线、节拍与绑定章节
+  ├── super-agent/             Super Agent + Writer–Reader 双视角物理隔离闭环
+  ├── harness/ & tasks/        版本化 UTF-16 局部改稿 Harness 与 7 类任务契约
+  └── routes/                  按域拆分路由（projects / chapters / world / story / ingest / generate / v2 / harness / tasks）
+src/
+  ├── activity-context.tsx     跨页持久后台任务管理（转圈状态 / 未读小蓝点 / 暂停重编辑）
+  ├── pages/CreateHome.tsx     书架首页 + 书脊展开微画布 + 实时骨架预览（Live Blueprint）
+  ├── pages/StorylineStudio.tsx 统一「大纲与故事线」四级递归树 + 8 阶段伏笔 + 全书正文生成
+  ├── pages/WritingStudio.tsx  折叠式正文优先写作台 + 禅模式 + 划词悬浮栏 + Super Agent 副驾
+  └── components/              SuperAgentCopilot · PlotWorkshop · LiveBlueprint · OnboardingTour · Screenplay · GameScript 等
+eval/                          金标准（74 条检索查询）· 提取 GT · 基线 · 回归门 · Harness/Task 离线验收
+docs/                          架构文档、按钮排查审计报告、部署说明与交接记录
 ```
 
-## 📌 当前边界
+---
 
-- 单机单用户，无鉴权（默认只监听回环地址）；检索为词法混合 + 查询形态门控向量召回（未配置 Embedding 或覆盖率不足时静默回落词法），重排器经实验决策暂缓（真噪声率仅 5.6%，见 `eval/reports/`）
-- 多人协作与发布同步不在范围内；数据全量可导出为 JSON
+## 📌 边界与安全说明
 
-详细模块说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+- **单机本地优先**：默认仅绑定 `127.0.0.1`，无外部账号依赖，全部创作数据存储在 `.data/`（已 `.gitignore`），支持全量 JSON 备份与 TXT / Markdown / DOCX / EPUB 导出。
+- **密钥隔离**：API Key 刻意不持久化到数据库，也不进入任何 Git 提交或轨迹快照；生产部署请配合环境变量与反向代理鉴权（见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)）。

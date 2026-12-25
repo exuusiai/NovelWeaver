@@ -17,6 +17,10 @@ export function buildProjectExport(projectId: string) {
     events: sql.all<Record<string, unknown>>('SELECT * FROM events WHERE project_id = ? ORDER BY narrative_order', projectId).map(decodeRow),
     relations: sql.all('SELECT * FROM relations WHERE project_id = ?', projectId),
     foreshadowing: sql.all('SELECT * FROM foreshadowing WHERE project_id = ?', projectId),
+    foreshadowingMeta: sql.all(`SELECT m.* FROM foreshadowing_meta m JOIN foreshadowing f
+      ON f.id=m.foreshadowing_id WHERE f.project_id=?`, projectId),
+    beats: sql.all('SELECT * FROM story_beats WHERE project_id = ? ORDER BY order_index', projectId),
+    readerSnapshots: sql.all('SELECT * FROM reader_snapshots WHERE project_id = ? ORDER BY created_at', projectId),
     facts: sql.all('SELECT * FROM story_facts WHERE project_id = ? ORDER BY introduced_position, importance DESC', projectId),
     chapterOutlines: sql.all('SELECT * FROM chapter_outlines WHERE project_id = ? ORDER BY created_at', projectId),
     // 完整快照：以下为证据链与可复现性数据（正文记忆含向量可省重算；审查与
@@ -29,7 +33,14 @@ export function buildProjectExport(projectId: string) {
       WHERE c.project_id=? ORDER BY h.created_at`, projectId),
     analysisRuns: sql.all('SELECT * FROM analysis_runs WHERE project_id = ? ORDER BY created_at', projectId),
     analysisJobs: sql.all('SELECT * FROM analysis_jobs WHERE project_id = ? ORDER BY created_at', projectId),
-    schemaVersion: 3,
+    sourceBindings: sql.all('SELECT * FROM source_bindings WHERE chapter_id IN (SELECT id FROM chapters WHERE project_id=?)',projectId),
+    memoryScopes: sql.all('SELECT * FROM memory_scopes WHERE project_id=?',projectId),
+    harnessDependencies: sql.all('SELECT * FROM harness_dependencies WHERE project_id=?',projectId),
+    harnessEvidence: sql.all('SELECT * FROM harness_evidence WHERE project_id=?',projectId),
+    harnessRuns: sql.all('SELECT * FROM harness_runs WHERE project_id=?',projectId),
+    harnessReceipts: sql.all('SELECT * FROM harness_receipts WHERE project_id=?',projectId),
+    harnessSnapshots: sql.all('SELECT * FROM harness_snapshots WHERE run_id IN (SELECT id FROM harness_runs WHERE project_id=?)',projectId),
+    schemaVersion: 4,
     exportedAt: sql.now(),
   }
 }

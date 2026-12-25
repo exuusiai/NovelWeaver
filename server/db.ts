@@ -269,7 +269,7 @@ function seedDemo() {
     ['季岚', '林澈', 'debt', '旧日引路人与同行者', 'mixed', 78], ['顾衡', '林雾', 'surveillance', '监视', 'negative', 70],
     ['顾衡', '潮汐议会', 'leadership', '议长', 'neutral', 92], ['潮汐议会', '第七码头', 'suppression', '封锁存在', 'negative', 88],
   ] as const
-  relations.forEach(([from, to, type, label, sentiment, strength]) => db.prepare(`INSERT INTO relations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+  relations.forEach(([from, to, type, label, sentiment, strength]) => db.prepare(`INSERT INTO relations (id,project_id,from_entity_id,to_entity_id,type,label,sentiment,strength,valid_from,valid_to,created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
     .run(id(), projectId, entityIds[from], entityIds[to], type, label, sentiment, strength, '', '', stamp))
 
   db.prepare('INSERT INTO foreshadowing VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(id(), projectId, '白塔的第十三声钟', chapterIds[0], null, 'open', '第三章再次由闻舟强调，预计在第一卷末回收。', stamp)
@@ -287,6 +287,8 @@ for (const statement of [
   "ALTER TABLE reviews ADD COLUMN fingerprint TEXT NOT NULL DEFAULT ''",
   "ALTER TABLE chapters ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''",
   "ALTER TABLE chapters ADD COLUMN analyzed_hash TEXT NOT NULL DEFAULT ''",
+  'ALTER TABLE projects ADD COLUMN planned_parts INTEGER',
+  'ALTER TABLE projects ADD COLUMN units_per_part INTEGER',
   'ALTER TABLE projects ADD COLUMN import_revision INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE analysis_jobs ADD COLUMN import_revision INTEGER NOT NULL DEFAULT -1',
   "ALTER TABLE memory_chunks ADD COLUMN embedding_model TEXT NOT NULL DEFAULT ''",
@@ -295,6 +297,10 @@ for (const statement of [
   "ALTER TABLE relations ADD COLUMN canon_status TEXT NOT NULL DEFAULT 'candidate'",
   "ALTER TABLE relations ADD COLUMN evidence TEXT NOT NULL DEFAULT ''",
   "ALTER TABLE relations ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''",
+  'ALTER TABLE chapters ADD COLUMN revision INTEGER NOT NULL DEFAULT 1',
+  'ALTER TABLE chapters ADD COLUMN prose_revision INTEGER',
+  'ALTER TABLE chapters ADD COLUMN story_tick INTEGER',
+  "ALTER TABLE projects ADD COLUMN format_type TEXT NOT NULL DEFAULT 'novel'",
 ]) {
   try { db.exec(statement) } catch { /* column already exists */ }
 }
@@ -345,6 +351,154 @@ function ensureFactSummaries() {
 }
 
 ensureFactSummaries()
+
+// Harness metadata lives beside the existing domain tables so old positional INSERTs
+// remain compatible. A revision is monotonic, including when identical text is restored.
+db.exec(`
+CREATE TABLE IF NOT EXISTS source_bindings (
+  kind TEXT NOT NULL, item_id TEXT NOT NULL, chapter_id TEXT NOT NULL,
+  source_revision INTEGER NOT NULL, validity TEXT NOT NULL DEFAULT 'current',
+  PRIMARY KEY(kind, item_id, chapter_id)
+);
+CREATE TABLE IF NOT EXISTS memory_scopes (
+  kind TEXT NOT NULL, item_id TEXT NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  metadata TEXT NOT NULL DEFAULT '{}', PRIMARY KEY(kind, item_id)
+);
+CREATE TABLE IF NOT EXISTS harness_dependencies (
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  source_kind TEXT NOT NULL, source_id TEXT NOT NULL, target_chapter_id TEXT NOT NULL REFERENCES chapters(id) ON DELETE CASCADE,
+  relation TEXT NOT NULL, evidence_ids TEXT NOT NULL DEFAULT '[]'
+);
+CREATE TABLE IF NOT EXISTS harness_runs (
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  payload TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS harness_evidence (
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  locator TEXT NOT NULL, text TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS harness_receipts (
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, idempotency_key TEXT NOT NULL,
+  fingerprint TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(project_id, idempotency_key)
+);
+CREATE TABLE IF NOT EXISTS harness_snapshots (
+  id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES harness_runs(id) ON DELETE CASCADE,
+  payload TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_source_bindings_chapter ON source_bindings(chapter_id, validity);
+CREATE TRIGGER IF NOT EXISTS chapter_revision AFTER UPDATE OF content, title, summary, pov, position, story_tick ON chapters
+WHEN NEW.content != OLD.content OR NEW.title != OLD.title OR NEW.summary != OLD.summary
+ OR NEW.pov != OLD.pov OR NEW.position != OLD.position OR NEW.story_tick IS NOT OLD.story_tick
+BEGIN
+  UPDATE chapters SET revision=OLD.revision+1 WHERE id=NEW.id;
+  UPDATE source_bindings SET validity='stale' WHERE chapter_id=NEW.id;
+END;
+-- Track the earliest revision with the current text. NULL on existing rows
+-- means we have no proof about earlier revisions. Both triggers use OLD so
+-- their relative execution order does not matter.
+CREATE TRIGGER IF NOT EXISTS chapter_prose_revision AFTER UPDATE OF content, title, summary, pov, position, story_tick ON chapters
+WHEN NEW.content != OLD.content OR OLD.prose_revision IS NULL
+BEGIN
+  UPDATE chapters SET prose_revision=OLD.revision + (NEW.content != OLD.content) WHERE id=NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS chapter_deleted_sources AFTER DELETE ON chapters BEGIN
+  UPDATE source_bindings SET validity='missing' WHERE chapter_id=OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS fact_source_insert AFTER INSERT ON story_facts WHEN NEW.source_chapter_id IS NOT NULL BEGIN
+  INSERT OR REPLACE INTO source_bindings SELECT 'fact', NEW.id, c.id, c.revision, 'current' FROM chapters c WHERE c.id=NEW.source_chapter_id;
+END;
+CREATE TRIGGER IF NOT EXISTS event_source_insert AFTER INSERT ON events WHEN NEW.chapter_id IS NOT NULL BEGIN
+  INSERT OR REPLACE INTO source_bindings SELECT 'event', NEW.id, c.id, c.revision, 'current' FROM chapters c WHERE c.id=NEW.chapter_id;
+END;
+CREATE TRIGGER IF NOT EXISTS entity_source_insert AFTER INSERT ON entities WHEN NEW.source_chapter_id IS NOT NULL BEGIN
+  INSERT OR REPLACE INTO source_bindings SELECT 'entity', NEW.id, c.id, c.revision, 'current' FROM chapters c WHERE c.id=NEW.source_chapter_id;
+END;
+INSERT OR IGNORE INTO source_bindings SELECT 'fact', f.id, c.id, c.revision, CASE WHEN c.content_hash != '' AND c.analyzed_hash != c.content_hash THEN 'stale' ELSE 'current' END FROM story_facts f JOIN chapters c ON c.id=f.source_chapter_id;
+INSERT OR IGNORE INTO source_bindings SELECT 'event', e.id, c.id, c.revision, CASE WHEN c.content_hash != '' AND c.analyzed_hash != c.content_hash THEN 'stale' ELSE 'current' END FROM events e JOIN chapters c ON c.id=e.chapter_id;
+INSERT OR IGNORE INTO source_bindings SELECT 'entity', e.id, c.id, c.revision, CASE WHEN c.content_hash != '' AND c.analyzed_hash != c.content_hash THEN 'stale' ELSE 'current' END FROM entities e JOIN chapters c ON c.id=e.source_chapter_id;
+
+-- V2 companion tables (keep legacy positional INSERTs on story_facts/relations/foreshadowing 100% compatible)
+CREATE TABLE IF NOT EXISTS fact_temporal (
+  fact_id TEXT PRIMARY KEY REFERENCES story_facts(id) ON DELETE CASCADE,
+  valid_from_tick INTEGER,
+  valid_to_tick INTEGER,
+  superseded_by TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS relation_temporal (
+  relation_id TEXT PRIMARY KEY REFERENCES relations(id) ON DELETE CASCADE,
+  valid_from_tick INTEGER,
+  valid_to_tick INTEGER,
+  superseded_by TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS foreshadowing_meta (
+  foreshadowing_id TEXT PRIMARY KEY REFERENCES foreshadowing(id) ON DELETE CASCADE,
+  stage TEXT NOT NULL DEFAULT 'idea',
+  author_truth TEXT NOT NULL DEFAULT '',
+  target_reader_effect TEXT NOT NULL DEFAULT '',
+  actual_reader_salience TEXT NOT NULL DEFAULT 'none',
+  misdirection_plan TEXT NOT NULL DEFAULT '',
+  evidence_refs TEXT NOT NULL DEFAULT '[]',
+  payoff_prerequisites TEXT NOT NULL DEFAULT '[]',
+  last_mentioned_position INTEGER NOT NULL DEFAULT -1,
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+-- V2 tables: Storyline Beats, Reader Epistemic Snapshots, and H-MEM Hierarchical Summaries
+CREATE TABLE IF NOT EXISTS story_beats (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  plotline_id TEXT REFERENCES plotlines(id) ON DELETE SET NULL,
+  chapter_id TEXT REFERENCES chapters(id) ON DELETE SET NULL,
+  volume_id TEXT REFERENCES volumes(id) ON DELETE SET NULL,
+  title TEXT NOT NULL,
+  beat_type TEXT NOT NULL DEFAULT 'rising',
+  order_index INTEGER NOT NULL DEFAULT 0,
+  story_tick INTEGER,
+  status TEXT NOT NULL DEFAULT 'planned',
+  goal TEXT NOT NULL DEFAULT '',
+  conflict TEXT NOT NULL DEFAULT '',
+  turn TEXT NOT NULL DEFAULT '',
+  pov_entity_id TEXT NOT NULL DEFAULT '',
+  participants TEXT NOT NULL DEFAULT '[]',
+  location TEXT NOT NULL DEFAULT '',
+  can_write TEXT NOT NULL DEFAULT '[]',
+  secret_constraints TEXT NOT NULL DEFAULT '[]',
+  target_reader_effect TEXT NOT NULL DEFAULT '{}',
+  foreshadowing_actions TEXT NOT NULL DEFAULT '[]',
+  format_meta TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reader_snapshots (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  chapter_id TEXT REFERENCES chapters(id) ON DELETE CASCADE,
+  beat_id TEXT REFERENCES story_beats(id) ON DELETE SET NULL,
+  chapter_position INTEGER NOT NULL DEFAULT 0,
+  chapter_revision INTEGER NOT NULL DEFAULT 1,
+  known_facts TEXT NOT NULL DEFAULT '[]',
+  suspicions TEXT NOT NULL DEFAULT '[]',
+  misconceptions TEXT NOT NULL DEFAULT '[]',
+  remembered_clues TEXT NOT NULL DEFAULT '[]',
+  open_questions TEXT NOT NULL DEFAULT '[]',
+  emotions TEXT NOT NULL DEFAULT '{}',
+  summary TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS memory_summaries (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  level TEXT NOT NULL,
+  ref_id TEXT NOT NULL,
+  parent_id TEXT,
+  summary TEXT NOT NULL DEFAULT '',
+  keywords TEXT NOT NULL DEFAULT '',
+  child_ids TEXT NOT NULL DEFAULT '[]',
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_story_beats_project ON story_beats(project_id, order_index);
+CREATE INDEX IF NOT EXISTS idx_reader_snapshots_project ON reader_snapshots(project_id, chapter_position DESC, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_memory_summaries_project ON memory_summaries(project_id, level, ref_id);
+`)
 
 export const sql = {
   now,

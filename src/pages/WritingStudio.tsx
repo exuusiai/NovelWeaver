@@ -1,11 +1,24 @@
+import { chapterGoal } from '../../shared/prose'
+import { useActivity } from '../activity-context'
+import { ScriptPreview } from '../components/Screenplay'
+import { chapterNumber, plannedUnitWords } from '../../shared/formats'
+import { CopyCandidate, WriteCandidate } from '../components/WriteCandidate'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Type, Maximize2, Bookmark, BookmarkCheck, BookOpen, Check, ChevronDown, Copy, EyeOff, ChevronLeft, ChevronRight, Eye, FilePlus2, Filter, FolderPlus, History, ListTree, Loader2, PanelRightClose, Pencil, Pin, PinOff, RotateCcw, Save, ShieldAlert, Sparkles, Target, Trash2, WandSparkles } from 'lucide-react'
-import { api, patch, post, remove } from '../api'
-import { useNavigate } from 'react-router-dom'
+import { Maximize2, Type, PanelLeftClose, PanelLeftOpen, GripVertical, Bookmark, BookmarkCheck, BookOpen, Check, ChevronDown, Copy, EyeOff, ChevronLeft, ChevronRight, Eye, FilePlus2, Filter, FolderPlus, History, ListTree, Loader2, PanelRightClose, Pencil, Pin, PinOff, RotateCcw, Save, ShieldAlert, Sparkles, Target, Trash2, WandSparkles } from 'lucide-react'
+import { flushSync } from 'react-dom'
+import { transition } from '../flow'
+import { SelectionActions } from '../components/SelectionActions'
+import { HarnessPanel, type RevisionHandle } from '../components/HarnessPanel'
+import { SuperAgentCopilot } from '../components/SuperAgentCopilot'
+import { TaskPanel } from '../components/TaskPanel'
+import { DiffView } from '../components/DiffView'
+import { api, copyText, patch, post, remove, reportError, requireCandidate, streamEvents } from '../api'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useProject } from '../project-context'
-import type { Chapter, ChapterHistory, ContextReport, GenerationResult, PrecheckIssue, Volume } from '../types'
-import { Badge, Button, EmptyState, Field, IconButton, Input, MarkdownLike, Modal, Textarea } from '../components/ui'
+import type { Chapter, ChapterHistory, ContextReport, FormatType, GenerationResult, PrecheckIssue, StoryBeat, Volume } from '../types'
+import { Badge, Button, EmptyState, Field, IconButton, Input, LoadingState, MarkdownLike, Modal, Textarea, tooltip } from '../components/ui'
 
+const defaultPrompt = '根据当前细纲，生成下一场景；保持视角和既有设定，不新增未经确认的能力。'
 const snapshotOf = (chapter: Chapter) => JSON.stringify([chapter.title, chapter.content, chapter.summary, chapter.pov, chapter.status, chapter.target_words, chapter.detailed_outline || ''])
 const cleanGeneratedProse = (output: string) => output
   .replace(/^#.*\n/, '')
@@ -21,20 +34,61 @@ const cleanAdoptable = (output: string) => cleanGeneratedProse(output)
   .replace(/^>\s*本(?:地|地模式)模式[\s\S]*?(?:配置模型后[^\n]*|\n\n)/gm, '')
   .trim()
 
+// Preserve the streaming editor and durable job pollers across copilot tabs.
+function CopilotPanel({ visible, children }: { visible: boolean; children: React.ReactNode }) {
+  const [visited, setVisited] = useState(visible)
+  useEffect(() => { if (visible) setVisited(true) }, [visible])
+  if (!visited && !visible) return null
+  return <div style={{ display: visible ? 'contents' : 'none' }}>{children}</div>
+}
+
 export function WritingStudio() {
-  const { projectId } = useProject()
+  const { projectId, project, reloadProjects, bootstrap } = useProject()
+  const initializing = bootstrap?.status === 'running'
   const navigate = useNavigate()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const activeBeatId = searchParams.get('beatId') || ''
+  const queryChapterId = searchParams.get('chapterId') || ''
+  const formatType = (project?.format_type || 'novel') as FormatType
+  const isGame = formatType === 'game_script'
+  const isScriptFormat = formatType === 'screenplay' || formatType === 'short_drama'
+  const hasScriptPreview = isScriptFormat || isGame
+  const scriptLabel = isGame ? '文案' : '剧本'
+  const unit = isGame ? '任务节点' : isScriptFormat ? '场次' : '章节'
+  const [scriptPreview, setScriptPreview] = useState(false)
+  const [copilotTab, setCopilotTab] = useState<'super' | 'revise' | 'classic'>('super')
   const [chapters, setChapters] = useState<Chapter[]>([])
   const [volumes, setVolumes] = useState<Volume[]>([])
-  const [selectedId, setSelectedId] = useState(sessionStorage.getItem('novelweaver.chapter') || '')
+  const [selectedId, setSelectedId] = useState(queryChapterId || sessionStorage.getItem('novelweaver.chapter') || '')
   const [draft, setDraft] = useState<Chapter | null>(null)
   const [saving, setSaving] = useState(false)
   const [saved, setSaved] = useState(false)
   const [autosave, setAutosave] = useState<'saved' | 'pending' | 'saving' | 'error' | 'copied'>('saved')
-  const [panelOpen, setPanelOpen] = useState(() => localStorage.getItem('novelweaver.agent.open') !== '0' && window.innerWidth > 640)
-  const [panelPinned, setPanelPinned] = useState(() => localStorage.getItem('novelweaver.agent.pinned') !== '0' && window.innerWidth > 860)
-  const [prompt, setPrompt] = useState('根据当前细纲，生成下一场景；保持视角和既有设定，不新增未经确认的能力。')
-  const [task, setTask] = useState<'chapter_outline' | 'prose'>('chapter_outline')
+  const [beats, setBeats] = useState<StoryBeat[]>([])
+  const beat = activeBeatId ? beats.find(b => b.id === activeBeatId)
+    : draft ? beats.find(b => b.chapter_id === draft.id) : undefined
+  const assistantPanel = useRef<HTMLElement>(null)
+  const superAgent = useRef<{ generate: () => void }>(null)
+  const [autoWrite, setAutoWrite] = useState(false)
+  const [loadError, setLoadError] = useState('')
+  const [railOpen, setRailOpen] = useState(() => {
+    const saved = localStorage.getItem('novelweaver.rail')
+    return saved === null ? innerWidth >= 1380 : saved === '1'
+  })
+  useEffect(() => {
+    const media = matchMedia('(min-width: 1380px)')
+    const adjustRail = () => {
+      if (localStorage.getItem('novelweaver.rail') === null) setRailOpen(media.matches)
+    }
+    media.addEventListener('change', adjustRail)
+    return () => media.removeEventListener('change', adjustRail)
+  }, [])
+  const [split, setSplit] = useState(38)
+  const panes = useRef<HTMLDivElement>(null)
+  const [panelOpen, setPanelOpen] = useState(() => Boolean(activeBeatId) || (localStorage.getItem('novelweaver.agent.open') !== '0' && window.innerWidth > 640))
+  const [panelPinned, setPanelPinned] = useState(() => localStorage.getItem('novelweaver.agent.pinned') !== '0')
+  const [prompt, setPrompt] = useState(defaultPrompt)
+  const [task, setTask] = useState<'chapter_outline' | 'prose'>('prose')
   const [generating, setGenerating] = useState(false)
   const [generateError, setGenerateError] = useState('')
   const [variants, setVariants] = useState<GenerationResult[]>([])
@@ -51,7 +105,8 @@ export function WritingStudio() {
   const [contextReport, setContextReport] = useState<ContextReport | null>(null)
   const [previewing, setPreviewing] = useState(false)
   const [workshopStage, setWorkshopStage] = useState('scan')
-  const [outlineExpanded, setOutlineExpanded] = useState(true)
+  const [metaOpen, setMetaOpen] = useState(false)
+  const [outlineExpanded, setOutlineExpanded] = useState(false)
   const [outlineEditing, setOutlineEditing] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
   const [historyRows, setHistoryRows] = useState<ChapterHistory[]>([])
@@ -61,6 +116,33 @@ export function WritingStudio() {
   })
   useEffect(() => { try { localStorage.setItem('novelweaver.reader.fontSize', String(reader.fontSize)); localStorage.setItem('novelweaver.reader.lineHeight', String(reader.lineHeight)); localStorage.setItem('novelweaver.reader.width', String(reader.width)) } catch { /* ignore */ } }, [reader])
   const [focusMode, setFocusMode] = useState(false)
+  const editor = useRef<HTMLTextAreaElement>(null)
+  const revision = useRef<RevisionHandle>(null)
+  const [passage, setPassage] = useState<GenerationResult['selectionSnapshot']>()
+  const selection = passage?.text.trim() ?? ''
+  const [barVisible, setBarVisible] = useState(false)
+  const zen = (enabled: boolean) => {
+    transition('zen', () => {
+      setFocusMode(enabled)
+      setScriptPreview(false)
+      setBarVisible(false)
+    })
+  }
+  useEffect(() => {
+    if (!focusMode) return
+    editor.current?.focus()
+    const exit = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.isComposing || document.querySelector('dialog[open], .palette-backdrop')
+        || !editor.current?.getClientRects().length) return
+      zen(false)
+    }
+    window.addEventListener('keydown', exit)
+    return () => window.removeEventListener('keydown', exit)
+  }, [focusMode])
+  const setLayout = (ratio: number) => {
+    setPanelOpen(true); setPanelPinned(true); setSplit(ratio)
+  }
+  const resize = (percent: number) => setSplit(Math.max(32, Math.min(70, Math.round(percent))))
   const [readerOpen, setReaderOpen] = useState(false)
   const [compareWith, setCompareWith] = useState('')
   const [compareBase, setCompareBase] = useState('')
@@ -71,18 +153,19 @@ export function WritingStudio() {
   const saveRefRef = useRef<() => Promise<boolean>>(() => Promise.resolve(false))
   const expectedUpdatedRef = useRef('')
   const errorSnapshotRef = useRef('')
-  const savingRef = useRef(false)
+  const saveInFlight = useRef<Promise<boolean> | null>(null)
 
   const selectChapter = async (id: string) => {
     if (id === selectedId) return
+    if (saveInFlight.current && !await saveInFlight.current) return
     // 切章前先把未保存内容落盘；失败则留在本章并明确提示，绝不静默丢弃
     if (draftRef.current && snapshotOf(draftRef.current) !== savedSnapshotRef.current) {
       const ok = await save()
       if (!ok) { setAdoptionNotice('本章保存失败，未切换章节——内容仍在本页，请点「保存」重试。'); return }
     }
-    savedSnapshotRef.current = ''; setAutosave('pending')
+    if (activeBeatId || queryChapterId) setSearchParams({}, { replace: true })
     setSelectedId(id); setVariants([]); setActiveVariant(0)
-    setSelection(''); selectionRef.current = null  // ④切章清选区：旧章文字不进入新章生成
+    setPassage(undefined)  // ④切章清选区：旧章文字不进入新章生成
   }
   const applyDraft = (row: Chapter) => {
     draftRef.current = row
@@ -96,48 +179,87 @@ export function WritingStudio() {
   // 甚至浏览器崩溃，都能从这里恢复。保存成功后镜像即清除。
   const mirrorKey = (chapterId: string) => `novelweaver.draft.${chapterId}`
   const writeMirror = (chapter: Chapter) => {
-    try { localStorage.setItem(mirrorKey(chapter.id), JSON.stringify({ title: chapter.title, content: chapter.content, summary: chapter.summary, savedAt: new Date().toISOString() })) } catch { /* 存储满时静默 */ }
+    try { localStorage.setItem(mirrorKey(chapter.id), JSON.stringify({ title: chapter.title, content: chapter.content, summary: chapter.summary, detailed_outline: chapter.detailed_outline, pov: chapter.pov, target_words: chapter.target_words, status: chapter.status, savedAt: new Date().toISOString() })) } catch { /* 存储满时静默 */ }
   }
   const readMirror = (chapterId: string) => {
-    try { return JSON.parse(localStorage.getItem(mirrorKey(chapterId)) || 'null') as { title?: string; content?: string; summary?: string; savedAt?: string } | null } catch { return null }
+    try { return JSON.parse(localStorage.getItem(mirrorKey(chapterId)) || 'null') as (Partial<Pick<Chapter, 'title' | 'content' | 'summary' | 'detailed_outline' | 'pov' | 'target_words' | 'status'>> & { savedAt?: string }) | null } catch { return null }
   }
   const clearMirror = (chapterId: string) => { try { localStorage.removeItem(mirrorKey(chapterId)) } catch { /* ignore */ } }
   const [localDraftNotice, setLocalDraftNotice] = useState<{ savedAt?: string; restore: () => void } | null>(null)
 
   const discardDraft = () => { draftRef.current = null; savedSnapshotRef.current = ''; errorSnapshotRef.current = ''; setDraft(null) }
 
-  const load = async (preferredId = selectedId) => {
-    const [rows, volumeRows] = await Promise.all([api<Chapter[]>(`/api/projects/${projectId}/chapters`), api<Volume[]>(`/api/projects/${projectId}/volumes`)])
-    if (draftRef.current && snapshotOf(draftRef.current) !== savedSnapshotRef.current) void save()
+  const load = async (preferredId = selectedId, requestedBeat = activeBeatId, signal?: AbortSignal) => {
+    const root = `/api/projects/${projectId}`
+    const [rows, volumeRows, story] = await Promise.all([
+      api<Chapter[]>(root + '/chapters'), api<Volume[]>(root + '/volumes'),
+      api<{ beats: StoryBeat[] }>(root + '/beats'),
+    ])
+    if (signal?.aborted) return
+    const target = story.beats.find(b => b.id === requestedBeat)
+    if (requestedBeat && !target) throw new Error('节拍不存在，请返回故事线重新选择。')
+    const row = target ? rows.find(c => c.id === target.chapter_id)
+      : rows.find(c => c.id === preferredId) ?? rows[0]
+    if (target?.chapter_id && !row) throw new Error('节拍关联的章节不存在，请在故事线中重新绑定。')
+    const dirty = draftRef.current && snapshotOf(draftRef.current) !== savedSnapshotRef.current
     setVolumes(volumeRows)
     setChapters(rows)
-    const id = rows.some((row) => row.id === preferredId) ? preferredId : rows[0]?.id || ''
-    setSelectedId(id)
-    const row = rows.find((item) => item.id === id) || null
+    if (dirty && rows.some(c => c.id === draftRef.current?.id)) {
+      if (row?.id !== draftRef.current?.id) {
+        setSearchParams({}, { replace: true })
+        setAdoptionNotice('当前章节仍有未保存的修改，请保存后再切换。')
+      }
+      return
+    }
+    setBeats(story.beats)
+    setSelectedId(row?.id ?? '')
     if (row) applyDraft(row); else discardDraft()
   }
-  useEffect(() => { load() }, [projectId])
+  useEffect(() => {
+    const controller = new AbortController()
+    setLoadError('')
+    if (activeBeatId || queryChapterId) { setFocusMode(false); setPanelOpen(true); setCopilotTab('super') }
+    if (!initializing && (activeBeatId || queryChapterId || !chapters.length)) {
+      void load(queryChapterId || selectedId, activeBeatId, controller.signal).catch(error => {
+        if (!controller.signal.aborted) setLoadError(error.message)
+      })
+    }
+    return () => controller.abort()
+  }, [projectId, activeBeatId, queryChapterId, initializing])
   useEffect(() => { draftRef.current = draft }, [draft])
   useEffect(() => {
     const row = chapters.find((item) => item.id === selectedId)
     if (row) {
-      if (draftRef.current && snapshotOf(draftRef.current) !== savedSnapshotRef.current) void save()
       applyDraft(row)
+      setMetaOpen(false)
+      setOutlineExpanded(false)
       setOutlineEditing(false)
       sessionStorage.setItem('novelweaver.chapter', row.id)
       // 保存失败/未保存时留下的本地草稿镜像：提示作者恢复
       const mirror = readMirror(row.id)
-      if (mirror && mirror.content && mirror.content !== row.content) {
+      if (mirror && snapshotOf({ ...row, ...mirror }) !== snapshotOf(row)) {
         setLocalDraftNotice({ savedAt: mirror.savedAt, restore: () => {
-          setDraft((current) => current && current.id === row.id ? { ...current, title: mirror.title || current.title, content: mirror.content || current.content, summary: mirror.summary || current.summary } : current)
+          setDraft((current) => current && current.id === row.id ? {
+            ...current, title: mirror.title ?? current.title, content: mirror.content ?? current.content,
+            summary: mirror.summary ?? current.summary, detailed_outline: mirror.detailed_outline ?? current.detailed_outline,
+            pov: mirror.pov ?? current.pov, status: mirror.status ?? current.status, target_words: mirror.target_words ?? current.target_words,
+          } : current)
           setLocalDraftNotice(null)
         } })
       } else setLocalDraftNotice(null)
     }
+  }, [selectedId, Boolean(chapters.length)])
+  useEffect(() => {
+    setVariants([]); setActiveVariant(0); setPassage(undefined)
+    setPrompt(previous => previous.includes('<<<选中段落>>>') ? defaultPrompt : previous)
+    setActionScope(''); setSummaryNotice(''); setGenerateError(''); setAdoptionNotice(null)
+    undoAdoptRef.current = null
+    setPartial('')
   }, [selectedId])
   useEffect(() => { localStorage.setItem('novelweaver.agent.open', panelOpen ? '1' : '0') }, [panelOpen])
   useEffect(() => { localStorage.setItem('novelweaver.agent.pinned', panelPinned ? '1' : '0') }, [panelPinned])
-  useEffect(() => { setContextReport(null); setPrecheckIssues(null) }, [prompt, task, draft?.id])
+  const previewVersion = useRef(0)
+  useEffect(() => { previewVersion.current++; setContextReport(null); setPrecheckIssues(null) }, [prompt, task, draft?.id])
   useEffect(() => {
     const handler = (event: BeforeUnloadEvent) => {
       if (draftRef.current && snapshotOf(draftRef.current) !== savedSnapshotRef.current) { event.preventDefault(); event.returnValue = '' }
@@ -153,10 +275,15 @@ export function WritingStudio() {
   const visibleChapters = useMemo(() => bookmarkedOnly ? chapters.filter((chapter) => Boolean(chapter.bookmarked)) : chapters, [chapters, bookmarkedOnly])
   const volumeGroups = useMemo(() => volumes.map((volume) => ({ volume, chapters: visibleChapters.filter((chapter) => chapter.volume_id === volume.id).sort((a, b) => (a.volume_order_index ?? a.position) - (b.volume_order_index ?? b.position)) })), [volumes, visibleChapters])
 
-  const save = async (): Promise<boolean> => {
+  const save = () => {
+    if (!saveInFlight.current) {
+      saveInFlight.current = saveOnce().finally(() => { saveInFlight.current = null })
+    }
+    return saveInFlight.current
+  }
+  const saveOnce = async (): Promise<boolean> => {
     const current = draftRef.current
-    if (!current || savingRef.current) return false
-    savingRef.current = true
+    if (!current) return false
     setSaving(true); setSaved(false); setAutosave('saving')
     // 字段级提交：只发真正变化的字段——另一窗口改了正文时，本窗口只改视角
     // 不会把旧正文一并提交（旧稿覆盖新稿的主要通道）
@@ -171,22 +298,31 @@ export function WritingStudio() {
     if (baseline && (baseline.detailed_outline || '') !== (current.detailed_outline || '')) changed.detailedOutline = current.detailed_outline || ''
     if (!baseline) { changed.title = current.title; changed.content = current.content; changed.summary = current.summary; changed.pov = current.pov; changed.status = current.status; changed.targetWords = current.target_words; changed.detailedOutline = current.detailed_outline || '' }
     if (expectedUpdatedRef.current) changed.expectedUpdatedAt = expectedUpdatedRef.current
+    if (current.revision) changed.baseRevision = current.revision
     const payload = changed
     const snapshot = snapshotOf(current)
     const previousSnapshot = savedSnapshotRef.current
-    savedSnapshotRef.current = snapshot
     try {
       const next = await patch<Chapter>(`/api/chapters/${current.id}`, payload)
       // 请求期间可能已切换/修改章节：只有同一章节且内容仍等于已保存快照时才合并
-      if (draftRef.current?.id !== current.id) { savedSnapshotRef.current = previousSnapshot; return true }
-      clearMirror(current.id)
+      if (draftRef.current?.id !== current.id) return false
       if (next.updated_at) expectedUpdatedRef.current = next.updated_at
-      setChapters((rows) => rows.map((row) => row.id === next.id ? { ...row, content: next.content } : row))
-      setDraft((row) => row && row.id === next.id && snapshotOf(row) === snapshot ? { ...row, ...next } : row)
+      setChapters((rows) => rows.map((row) => row.id === next.id ? { ...row, ...next } : row))
+      const unchanged = snapshotOf(draftRef.current) === snapshot
+      const merged = unchanged ? next : {
+        ...draftRef.current, revision: next.revision, updated_at: next.updated_at,
+        summary: draftRef.current.summary === current.summary ? next.summary : draftRef.current.summary,
+      }
+      draftRef.current = merged
+      savedSnapshotRef.current = snapshotOf(next)
+      setDraft(merged)
+      if ('content' in changed) void reloadProjects().catch(reportError)
+      if (unchanged) clearMirror(current.id)
+      else writeMirror(merged)
       errorSnapshotRef.current = ''
-      setSaved(true); setAutosave('saved')
+      setSaved(unchanged); setAutosave(unchanged ? 'saved' : 'pending')
       window.setTimeout(() => setSaved(false), 1800)
-      return true
+      return unchanged
     } catch (error) {
       savedSnapshotRef.current = previousSnapshot
       errorSnapshotRef.current = snapshot
@@ -197,16 +333,23 @@ export function WritingStudio() {
         const choice = window.confirm('此章已在另一窗口修改并保存。\n\n确定 = 用我窗口的版本覆盖（服务器新版本将存入历史）；取消 = 载入服务器版本（我的修改留在本地草稿镜像里）。')
         if (choice && serverChapter?.updated_at) {
           expectedUpdatedRef.current = serverChapter.updated_at
-          // 释放锁再重试：save() 在 savingRef=true 时直接 return false，递归调用等于没重试
-          savingRef.current = false; setSaving(false)
-          return save()
+          if (draftRef.current) draftRef.current = { ...draftRef.current, revision: serverChapter.revision }
+          return await saveOnce()
         }
-        if (serverChapter) { applyDraft(serverChapter); setAdoptionNotice('已载入另一窗口保存的版本；你的修改保存在本地草稿镜像中，可通过顶部提示恢复。') }
-        return true
+        if (serverChapter) {
+          const local = draftRef.current
+          setChapters(rows => rows.map(row => row.id === current.id ? serverChapter : row))
+          if (local) setLocalDraftNotice({ restore: () => {
+            setDraft({ ...local, revision: serverChapter.revision, updated_at: serverChapter.updated_at })
+            setLocalDraftNotice(null)
+          } })
+          applyDraft(serverChapter); setAdoptionNotice('已载入另一窗口保存的版本；你的修改保存在本地草稿镜像中，可通过顶部提示恢复。') }
+        return false
       }
+      setAdoptionNotice('保存失败：' + (error as Error).message)
       return false
     } finally {
-      savingRef.current = false; setSaving(false)
+      setSaving(false)
     }
   }
   useEffect(() => { saveRefRef.current = save })
@@ -217,18 +360,10 @@ export function WritingStudio() {
     if (draftRef.current && snapshotOf(draftRef.current) !== savedSnapshotRef.current) void saveRefRef.current()
   }, [])
 
-  // 站内跨页（设定/剧情/分析…）卸载写作页时：有未保存内容立即落盘。
-  // 异步保存不依赖组件存活（patch 已发出即会完成），镜像也已在编辑时写入。
-  const mountedRef = useRef(true)
-  useEffect(() => () => {
-    mountedRef.current = false
-    if (draftRef.current && snapshotOf(draftRef.current) !== savedSnapshotRef.current) void saveRefRef.current()
-  }, [])
-
   useEffect(() => {
     if (!draft) return
     const snapshot = snapshotOf(draft)
-    if (snapshot === savedSnapshotRef.current) { setAutosave('saved'); clearMirror(draft.id); return }
+    if (snapshot === savedSnapshotRef.current) { setAutosave('saved'); return }
     writeMirror(draft)
     if (snapshot === errorSnapshotRef.current) { setAutosave('error'); return }
     setAutosave('pending')
@@ -236,13 +371,16 @@ export function WritingStudio() {
     return () => window.clearTimeout(timer)
   }, [draft])
 
+  const prepareDraft = async () => {
+    if (draftRef.current?.id !== draft?.id) return null
+    if (saveInFlight.current && !await saveInFlight.current) throw new Error('保存未完成，已保留本地修改。')
+    if (draftRef.current?.id !== draft?.id) return null
+    if (draftRef.current && snapshotOf(draftRef.current) !== savedSnapshotRef.current && !await saveRefRef.current())
+      throw new Error('正文有未保存修改，请先保存。')
+    return draftRef.current
+  }
   const saveDetailedOutline = async () => {
-    if (!draft) return
-    const next = await patch<Chapter>(`/api/chapters/${draft.id}/outline`, { content: draft.detailed_outline, status: 'active' })
-    // 只合并细纲字段，避免服务端整章对象覆盖未保存的正文
-    setChapters((rows) => rows.map((row) => row.id === next.id ? { ...row, detailed_outline: next.detailed_outline, status: next.status } : row))
-    setDraft((current) => current?.id === next.id ? { ...current, detailed_outline: next.detailed_outline, status: next.status } : current)
-    setOutlineEditing(false)
+    if (await prepareDraft()) setOutlineEditing(false)
   }
   const addChapter = async () => {
     // 新建前先落盘当前章：避免"旧章还没保存完就切走"触发草稿恢复流程
@@ -250,8 +388,9 @@ export function WritingStudio() {
       const ok = await save()
       if (!ok) { setAdoptionNotice('当前章保存失败，已取消新建——请先点「保存」重试或复制正文。'); return }
     }
-    const row = await post<Chapter>(`/api/projects/${projectId}/chapters`, { title: '未命名章节', content: '', pov: '', targetWords: 3000, afterChapterId: draft?.id || null })
-    await load(row.id)
+    const row = await post<Chapter>(`/api/projects/${projectId}/chapters`, { title: `未命名${unit}`, content: '', pov: '', targetWords: plannedUnitWords(project) ?? (isGame ? 1500 : isScriptFormat ? 1200 : 3000), afterChapterId: draft?.id || null })
+    if (draft && (activeBeatId || queryChapterId)) setSearchParams({}, { replace: true })
+    await load(row.id, '')
   }
   const addVolume = async () => {
     const volume = await post<Volume>(`/api/projects/${projectId}/volumes`, volumeForm)
@@ -264,14 +403,14 @@ export function WritingStudio() {
   }
   const deleteVolume = async () => {
     if (!editingVolume) return
+    await prepareDraft()
     await remove(`/api/volumes/${editingVolume.id}`); setEditingVolume(null); await load(draft?.id)
   }
   const moveChapter = async (volumeId: string) => {
     if (!draft) return
-    const next = await patch<Chapter>(`/api/chapters/${draft.id}/volume`, { volumeId })
-    // 只合并卷字段：响应里的正文是服务端版本，可能不含自动保存前刚输入的内容
-    setChapters((rows) => rows.map((row) => row.id === next.id ? { ...row, volume_id: next.volume_id, volume_order_index: next.volume_order_index } : row))
-    setDraft((current) => current?.id === next.id ? { ...current, volume_id: next.volume_id, volume_order_index: next.volume_order_index } : current)
+    await prepareDraft()
+    await patch(`/api/chapters/${draft.id}/volume`, { volumeId })
+    await load(draft.id)
   }
   const updateMark = async (values: { bookmarked?: boolean; importance?: Chapter['importance']; note?: string; excluded?: boolean }) => {
     if (!draft) return
@@ -283,7 +422,10 @@ export function WritingStudio() {
     if (!draft) return
     const index = chapters.findIndex((chapter) => chapter.id === draft.id)
     const fallbackId = chapters[index + 1]?.id || chapters[index - 1]?.id || ''
-    await remove(`/api/chapters/${draft.id}`); setDeleteOpen(false); await load(fallbackId)
+    await remove(`/api/chapters/${draft.id}`)
+    clearMirror(draft.id); discardDraft()
+    if (activeBeatId || queryChapterId) setSearchParams({}, { replace: true })
+    setDeleteOpen(false); await load(fallbackId, '')
   }
   // 具体写作操作：写手点按钮而不是写提示词。每次生成前一句话说明范围。
   const quickActions = [
@@ -295,95 +437,97 @@ export function WritingStudio() {
   ] as const
   const runQuickAction = (action: { key: string; label: string; build: () => string; scope: string }) => {
     // 选区属于上一章时视为无选区——旧章文字绝不进入当前章的生成提示
-    const validSelection = selectionRef.current && draftRef.current && selectionRef.current.chapterId === draftRef.current.id
-    if (selectionRef.current && !validSelection) { setSelection(''); selectionRef.current = null }
-    const prompt = action.build()
-    if (!prompt) { setActionScope(`${action.label}需要先在当前正文中选中要处理的段落（至少 20 字）。`); return }
+    const validSelection = passage && draftRef.current && passage.chapterId === draftRef.current.id
+      && draftRef.current.content.slice(passage.start, passage.end) === passage.text
+    if (passage && !validSelection) { setPassage(undefined) }
+    const prompt = passage && !validSelection ? '' : action.build()
+    if (!prompt) { setActionScope(`${action.label}需要先在当前正文中选中要处理的段落。`); return }
     setTask('prose')
     setPrompt(prompt)
     setActionScope(validSelection ? `${action.scope}·选中「${selection.slice(0, 24)}…」` : action.scope)
   }
   const [actionScope, setActionScope] = useState('')
 
-  const generate = async () => {
-    if (!draft) return
-    const slot = variants.length
-    if (slot >= 3) { setGenerateError('最多保留 3 个对比版本；请先丢弃不需要的版本。'); return }
+  const [partial, setPartial] = useState('')
+  const activity = useActivity()
+  const summaryActivity = useActivity()
+  const effectivePrompt = (source: Chapter) => task === 'prose' && (!prompt.trim() || prompt === defaultPrompt)
+    ? chapterGoal(source, beat) : prompt
+  const generate = () => activity.run(async controller => {
+    if (!draft || generating) return
+    const version = previewVersion.current
+    let received = false
     setGenerating(true); setGenerateError('')
-    setVariants((current) => [...current, { output: '', model: '', citations: [], chapterId: draft.id, task, selectionSnapshot: selectionRef.current ? { ...selectionRef.current } : undefined }])
-    setActiveVariant(slot)
+    const bound = passage
     try {
-      const response = await fetch('/api/ai/generate/stream', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        // 传递编辑快照：未保存正文 + 当前细纲，保证"AI 真正读了我的细纲"
-        body: JSON.stringify({ projectId, chapterId: draft.id, task, prompt, chapterContent: draft.content, chapterOutline: draft.detailed_outline || undefined, scope: 'upto' }),
-      })
-      if (!response.ok || !response.body) {
-        const detail = await response.json().catch(() => null) as { error?: string } | null
-        throw new Error(detail?.error || `请求失败：${response.status}`)
-      }
-      const reader = response.body.getReader()
-      const decoder = new TextDecoder()
-      let buffer = ''
-      let finished = false
-      while (!finished) {
-        const chunk = await reader.read()
-        if (chunk.done) break
-        buffer += decoder.decode(chunk.value, { stream: true })
-        const lines = buffer.split('\n')
-        buffer = lines.pop() || ''
-        for (const line of lines) {
-          if (!line.startsWith('data: ')) continue
-          let event: { type: string; text?: string; generationId?: string; output?: string; model?: string; citations?: GenerationResult['citations']; contextReport?: GenerationResult['contextReport']; message?: string }
-          try { event = JSON.parse(line.slice(6)) } catch { continue }
-          if (event.type === 'delta' && event.text) {
-            const text = event.text
-            setVariants((current) => current.map((item, index) => index === slot ? { ...item, output: item.output + text } : item))
-          } else if (event.type === 'done') {
-            setVariants((current) => current.map((item, index) => index === slot ? { generationId: event.generationId, output: event.output || '', model: event.model || '', citations: event.citations || [], contextReport: event.contextReport, chapterId: draft.id, task, selectionSnapshot: item.selectionSnapshot } : item))
-            finished = true
-          } else if (event.type === 'error') throw new Error(event.message || '生成失败。')
+      const source = await prepareDraft()
+      if (!source || source.id !== draft.id || controller.signal.aborted) return
+      const body = { projectId, chapterId: source.id, task, prompt: effectivePrompt(source), chapterContent: source.content,
+        chapterOutline: source.detailed_outline || undefined, scope: 'upto', baseRevision: source.revision }
+      // Classic generation publishes one validated artifact. A partial stream
+      // must never consume a comparison slot or enable adoption.
+      type Event = { type: 'delta'; text: string } | { type: 'error'; message?: string } | ({ type: 'done' } & GenerationResult)
+      for await (const event of streamEvents<Event>('/api/ai/generate/stream', body, controller.signal)) {
+        if (controller.signal.aborted || draftRef.current?.id !== draft.id) return
+        if (event.type === 'delta') {
+          if (received) setPartial(text => text + event.text)
+          else setPartial(event.text)
+          received = true
+          continue
         }
+        if (event.type !== 'done') continue
+        if (event.contextReport && version === previewVersion.current && snapshotOf(source) === snapshotOf(draftRef.current)) {
+          previewSnapshotRef.current = snapshotOf(source)
+          setContextReport(event.contextReport)
+        }
+        const result = requireCandidate(event)
+        setPartial('')
+        setVariants(rows => [...rows, { ...result, chapterId: draft.id, task, selectionSnapshot: bound || undefined }])
+        setActiveVariant(variants.length)
       }
     } catch (error) {
-      setVariants((current) => current.filter((item, index) => !(index === slot && !item.output.trim())))
-      setActiveVariant((current) => Math.min(current, Math.max(variants.length - 1, 0)))
-      setGenerateError((error as Error).message)
-    } finally {
-      setGenerating(false)
-    }
-  }
+      if (!controller.signal.aborted) setGenerateError((error as Error).message)
+    } finally { setGenerating(false) }
+  })
   const previewContext = async () => {
     if (!draft) return
-    setPreviewing(true)
+    const version = ++previewVersion.current
+    setPreviewing(true); setGenerateError(''); setContextReport(null); setPrecheckIssues(null)
     try {
+      const source = await prepareDraft()
+      if (!source || source.id !== draft.id || version !== previewVersion.current) return
       const [context, precheck] = await Promise.all([
         // 与实际生成完全同一份编辑快照：未保存正文 + 当前细纲 + upto 视角
-        post<{ report: ContextReport }>('/api/ai/context', { projectId, chapterId: draft.id, prompt, tokenBudget: 10000, chapterContent: draft.content, chapterOutline: draft.detailed_outline || undefined, scope: 'upto' }),
-        api<{ issues: PrecheckIssue[] }>(`/api/chapters/${draft.id}/precheck`).catch(() => ({ issues: [] as PrecheckIssue[] })),
+        post<{ report: ContextReport }>('/api/ai/context', { projectId, task, chapterId: source.id, baseRevision: source.revision, prompt: effectivePrompt(source), chapterContent: source.content, chapterOutline: source.detailed_outline || undefined, scope: 'upto' }),
+        api<{ issues: PrecheckIssue[] }>(`/api/chapters/${draft.id}/precheck`),
       ])
-      previewSnapshotRef.current = snapshotOf({ ...draft, content: draft.content } as Chapter); setContextReport(context.report); setPrecheckIssues(precheck.issues)
-    } finally { setPreviewing(false) }
+      if (draftRef.current?.id !== draft.id || version !== previewVersion.current) return
+      if (snapshotOf(source) !== snapshotOf(draftRef.current)) throw new Error('预览期间章节已修改，请重新预览。')
+      previewSnapshotRef.current = snapshotOf(source); setContextReport(context.report); setPrecheckIssues(precheck.issues)
+    } catch (error) { if (version === previewVersion.current) setGenerateError((error as Error).message) } finally { setPreviewing(false) }
   }
-  const rewriteSummary = async () => {
+  const rewriteSummary = () => summaryActivity.run(async ({ signal }) => {
     if (!draft) return
     setSummarizing(true); setSummaryNotice('')
     try {
-      const next = await post<Chapter>(`/api/chapters/${draft.id}/summary/rewrite`, {})
-      const hadUnsaved = draftRef.current && snapshotOf(draftRef.current) !== savedSnapshotRef.current
-      if (hadUnsaved) {
-        // 有未保存正文时只合并摘要字段，不用服务端整章覆盖本地编辑
-        setChapters((rows) => rows.map((row) => row.id === next.id ? { ...row, summary: next.summary } : row))
-        setDraft((current) => current?.id === next.id ? { ...current, summary: next.summary } : current)
-        setSummaryNotice('摘要已重写（正文有未保存修改，已保留你的本地版本，请手动保存）。')
-      } else {
-        setChapters((rows) => rows.map((row) => row.id === next.id ? next : row))
-        applyDraft(next)
-        setSummaryNotice('摘要已由模型重写，章节记忆同步更新。')
+      const source = await prepareDraft()
+      if (!source || source.id !== draft.id) return
+      const next = await post<Chapter>(`/api/chapters/${draft.id}/summary/rewrite`, { baseRevision: source.revision }, signal)
+      setChapters(rows => rows.map(row => row.id === next.id ? next : row))
+      const current = draftRef.current
+      if (!current || current.id !== next.id) return
+      if (snapshotOf(current) === snapshotOf(source)) applyDraft(next)
+      else {
+        expectedUpdatedRef.current = next.updated_at
+        savedSnapshotRef.current = snapshotOf(next)
+        setDraft({ ...current, updated_at: next.updated_at, revision: next.revision,
+          summary: current.summary === source.summary ? next.summary : current.summary })
       }
-    } catch (error) { setSummaryNotice((error as Error).message) } finally { setSummarizing(false) }
-  }
+      setSummaryNotice('已根据保存时的正文重写摘要，章节记忆已同步。')
+    } catch (error) {
+      if (!signal.aborted && draftRef.current?.id === draft.id) setSummaryNotice((error as Error).message)
+    } finally { setSummarizing(false) }
+  })
   const workshopPrompts: Record<string, string> = {
     scan: '扫描当前章节前的故事状态，列出本章必须承接的事实、未解决承诺和角色知识边界。',
     motivation: '分析本章出场角色的外在目标、内在需求、隐瞒信息与可接受代价。',
@@ -393,15 +537,18 @@ export function WritingStudio() {
   }
   const chooseStage = (stage: string) => { setWorkshopStage(stage); setPrompt(workshopPrompts[stage]) }
   const currentResult = variants[activeVariant] || null
+  // The scene ID and branch indentation are part of the script, not Markdown.
+  const adoptable = currentResult?.task === 'prose' && (isGame || formatType === 'screenplay')
+    ? currentResult.output.trim() : cleanAdoptable(currentResult?.output || '')
   const sendFeedback = (generationId: string | undefined, action: 'appended' | 'discarded') => {
-    if (generationId) void post(`/api/generations/${generationId}/feedback`, { action }).catch(() => undefined)
+    if (generationId) void post(`/api/generations/${generationId}/feedback`, { action }).catch(reportError)
   }
   const [adoptionNotice, setAdoptionNotice] = useState<string | null>(null)
   // 预览依据与编辑内容的一致性：作者改字后预览即过期，清空旧报告防止误信
   const previewSnapshotRef = useRef('')
   useEffect(() => {
     if (contextReport && previewSnapshotRef.current && snapshotOf(draftRef.current || ({ content: '' } as Chapter)) !== previewSnapshotRef.current) {
-      setContextReport(null)
+      setContextReport(null); setPrecheckIssues(null)
       previewSnapshotRef.current = ''
     }
   }, [draft, contextReport])
@@ -411,80 +558,77 @@ export function WritingStudio() {
   // 撤销记录：插入文本 + 前后锚文本 + 章节与候选 ID。
   // 多处匹配同一段文字时（原稿已有相同段落），indexOf 会定位到错误位置——
   // 此时用锚文本确认插入点，仍不确定就交给作者手动处理。
-  const undoAdoptRef = useRef<{ chapterId: string; inserted: string; preAnchor: string; postAnchor: string; generationId?: string } | null>(null)
+  const undoAdoptRef = useRef<{ chapterId: string; inserted: string; start: number; preAnchor: string; generationId?: string } | null>(null)
 
-  const undoAdoption = () => {
+  const undoAdoption = async () => {
     const record = undoAdoptRef.current
     if (!record || !draft || draft.id !== record.chapterId) { setAdoptionNotice('没有可撤销的采纳（或已切换章节）。'); return }
-    // 用前锚定位插入点：插入时记录了插入位置前的最后 30 字
-    // 只用前锚定位：锚失效（作者改了插入点前的文字）时停止自动撤销，
-    // 绝不回退到 indexOf——原稿另有相同段落时会删错位置
-    const anchorIndex = record.preAnchor ? draft.content.lastIndexOf(record.preAnchor) : -1
-    if (anchorIndex < 0) {
-      setAdoptionNotice('插入点前的文字已被修改，锚点失效。为防误删，不做自动撤销——请在编辑器中手动删除该段。')
+    const { start, inserted, preAnchor } = record
+    if (draft.content.slice(Math.max(0, start - 30), start + inserted.length) !== preAnchor + inserted) {
+      setAdoptionNotice('插入位置或正文已修改，请手动撤销。')
       return
     }
-    let insertStart = anchorIndex + record.preAnchor.length
-    while (insertStart < draft.content.length && '\n '.includes(draft.content[insertStart])) insertStart += 1
-    if (draft.content.slice(insertStart, insertStart + record.inserted.length) !== record.inserted) {
-      setAdoptionNotice('插入的内容已被修改（锚点后不是原文），无法自动撤销。请手动删除。')
-      return
-    }
-    const before = draft.content.slice(0, insertStart).replace(/\n\n$/, '')
-    const after = draft.content.slice(insertStart + record.inserted.length)
-    setDraft({ ...draft, content: `${before}${after ? `\n\n${after}` : ''}` })
+    draftRef.current = { ...draft, content: draft.content.slice(0, start) + draft.content.slice(start + inserted.length) }
+    setDraft(draftRef.current)
+    sendFeedback(record.generationId, 'discarded')
     undoAdoptRef.current = null
     // 撤销的是 record.generationId（记录时保存的），不是当前切换到的版本
     if (record.generationId) adoptedIdsRef.current.delete(record.generationId)
-    setAdoptionNotice('已撤销本次插入（只移除追加的文本，你后来写的内容保留）。请记得保存。')
+    setAdoptionNotice(await save() ? '已撤销本次插入并保存，保留了之后的修改。' : '已在编辑器里撤销，请重试保存。')
   }
 
   // ========== ⑤ 局部替换：重写对白/压缩描写的结果替换选区而非追加 ==========
-  const [selection, setSelection] = useState('')
-  const selectionRef = useRef<{ chapterId: string; text: string; start: number; end: number } | null>(null)
+
   const captureSelection = (target: HTMLTextAreaElement) => {
     const raw = target.value.slice(target.selectionStart, target.selectionEnd)
-    if (raw.trim().length >= 20 && draftRef.current) {
+    if (document.activeElement !== target) return
+    setBarVisible(Boolean(raw.trim()))
+    if (raw.trim() && draftRef.current) {
       // 保存原始文本与精确位置：替换校验用 raw，提示词展示才用 trim（含尾部换行的整段选择不再被拒）
-      setSelection(raw.trim())
-      selectionRef.current = { chapterId: draftRef.current.id, text: raw, start: target.selectionStart, end: target.selectionEnd }
-    } else {
-      setSelection('')
-      selectionRef.current = null
-    }
+      setPassage({ chapterId: draftRef.current.id, text: raw, start: target.selectionStart, end: target.selectionEnd })
+    } else setPassage(undefined)
   }
-  const replaceSelection = () => {
+  useEffect(() => {
+    const field = editor.current
+    if (!field) return
+    const changed = () => captureSelection(field)
+    field.addEventListener('selectionchange', changed)
+    return () => field.removeEventListener('selectionchange', changed)
+  }, [draft?.id, scriptPreview])
+  const replaceSelection = async () => {
+    if (currentResult?.executionStatus === 'pending') return
     // 优先用候选上绑定的生成时选区快照——生成后作者改选了 B 也不会把 A 的结果写进 B
-    const record = currentResult?.selectionSnapshot ?? selectionRef.current
+    const record = currentResult?.selectionSnapshot
     if (!record || !draft || record.chapterId !== draft.id) { setAdoptionNotice('该候选没有绑定的选区（或选区来自其他章节）。请选中段落后重新生成。'); return }
-    const cleaned = cleanAdoptable(currentResult?.output || '')
-    if (!cleaned.trim()) return
+    await replacePassage(record, adoptable)
+  }
+  const replacePassage = async (record: NonNullable<GenerationResult['selectionSnapshot']>, cleaned: string) => {
+    if (!cleaned.trim() || !draft) return
     const current = draftRef.current?.content || draft.content
     // 精确校验：原始选区文本（含空白）必须仍在记录的位置上
     if (current.slice(record.start, record.end) !== record.text) {
       setAdoptionNotice('生成时的选区对应的原文已修改，无法自动替换。请手动用生成结果替换。')
       return
     }
-    setDraft((row) => {
-      if (!row || row.id !== record.chapterId) return row
-      const content = row.content.slice(0, record.start) + cleaned + row.content.slice(record.end)
-      return { ...row, content }
-    })
-    selectionRef.current = null
-    setSelection('')
-    setAdoptionNotice('已替换选中段落。请检查改写结果并保存。')
+    const latest = draftRef.current
+    if (latest?.id !== record.chapterId) return
+    draftRef.current = { ...latest, content: current.slice(0, record.start) + cleaned + current.slice(record.end) }
+    setDraft(draftRef.current)
+    setPassage(undefined)
+    setAdoptionNotice(await save() ? '已替换选中段落并保存，可在历史版本中恢复。' : '已在编辑器里替换，请重试保存。')
   }
 
   const appendResult = async () => {
+    if (currentResult?.executionStatus === 'pending') return
     if (!draft || !currentResult?.output.trim()) return
     if (currentResult.chapterId && currentResult.chapterId !== draft.id) { setAdoptionNotice('该结果属于其他章节，已阻止追加——请切换回原章节采纳。'); return }
-    if (currentResult.task === 'chapter_outline') { setAdoptionNotice('这是细纲结果，请点「放入本章细纲」。'); return }
+    if (currentResult.task === 'chapter_outline') { setAdoptionNotice('这是细纲结果，请点「一键写入细纲」。'); return }
     if (currentResult.generationId && adoptedIdsRef.current.has(currentResult.generationId)) { setAdoptionNotice('该版本已追加过；如需再次插入请先生成新版本。'); return }
     // 预检完成后基于 draftRef.current（最新正文）插入，而不是点击时捕获的 draft.content
-    const before = await api<{ issues: Array<{ title: string }> }>(`/api/chapters/${draft.id}/precheck`).catch(() => ({ issues: [] }))
-    const latest = draftRef.current
+    const before = await api<{ issues: Array<{ title: string }> }>(`/api/chapters/${draft.id}/precheck`)
+    const latest = await prepareDraft()
     if (!latest || latest.id !== draft.id) { setAdoptionNotice('章节已切换，采纳中止。'); return }
-    const inserted = cleanAdoptable(currentResult.output)
+    const inserted = adoptable
     const merged = `${latest.content}${latest.content ? '\n\n' : ''}${inserted}`
     const preAnchor = latest.content.slice(-30)
     // 直接构造新 draft 并同步 draftRef（不等 useEffect），再调 save
@@ -497,9 +641,13 @@ export function WritingStudio() {
       return
     }
     if (currentResult.generationId) adoptedIdsRef.current.add(currentResult.generationId)
-    undoAdoptRef.current = { chapterId: draft.id, inserted, preAnchor, postAnchor: '', generationId: currentResult.generationId }
+    undoAdoptRef.current = { chapterId: draft.id, inserted: merged.slice(latest.content.length), start: latest.content.length, preAnchor, generationId: currentResult.generationId }
     sendFeedback(currentResult.generationId, 'appended')
-    const after = await api<{ issues: Array<{ title: string }> }>(`/api/chapters/${draft.id}/precheck`).catch(() => ({ issues: [] }))
+    const after = await api<{ issues: Array<{ title: string }> }>(`/api/chapters/${draft.id}/precheck`).catch(error => {
+      setAdoptionNotice(`已追加并保存，预检失败：${(error as Error).message}`)
+      return null
+    })
+    if (!after || draftRef.current?.id !== draft.id) return
     const beforeTitles = new Set(before.issues.map((issue) => issue.title))
     const added = after.issues.filter((issue) => !beforeTitles.has(issue.title))
     setAdoptionNotice(added.length
@@ -507,7 +655,7 @@ export function WritingStudio() {
       : '已追加到正文并保存；预检无新增提示。可点「撤销采纳」只移除插入的内容。')
   }
   const discardVariants = () => {
-    variants.forEach((item) => sendFeedback(item.generationId, 'discarded'))
+    variants.forEach(item => { if (!adoptedIdsRef.current.has(item.generationId || '')) sendFeedback(item.generationId, 'discarded') })
     setVariants([]); setActiveVariant(0)
   }
   const toggleFull = (item: ChapterHistory) => {
@@ -523,51 +671,225 @@ export function WritingStudio() {
 
   const openHistory = async () => {
     if (!draft) return
-    setHistoryOpen(true); setHistoryLoading(true)
+    setHistoryRows([]); setHistoryOpen(true); setHistoryLoading(true)
     try { setHistoryRows(await api<ChapterHistory[]>(`/api/chapters/${draft.id}/history`)) } finally { setHistoryLoading(false) }
   }
   const restoreHistory = async (historyId: string) => {
     if (!draft) return
+    await prepareDraft()
     const next = await post<Chapter>(`/api/chapters/${draft.id}/history/${historyId}/restore`, {})
     setChapters((rows) => rows.map((row) => row.id === next.id ? next : row))
     applyDraft(next)
     setHistoryOpen(false)
   }
 
-  if (!chapters.length) return <EmptyState icon={<BookOpen />} title="还没有章节" text="创建第一章后即可开始写作。" action={<Button onClick={addChapter}>创建第一章</Button>} />
-  return <div className={`writing-layout ${panelOpen ? 'ai-open' : 'ai-closed'} ${panelPinned ? 'ai-pinned' : 'ai-floating'}`}>
+  const refreshAfterCommit = async (advance = false) => {
+    const rows = await api<Chapter[]>(`/api/projects/${projectId}/chapters`)
+    void reloadProjects().catch(reportError)
+    const current = draftRef.current
+    const latest = rows.find(row => row.id === draft?.id)
+    if (!current || !latest || current.id !== latest.id) return
+    if (snapshotOf(current) === savedSnapshotRef.current) {
+      setChapters(rows)
+      const next = advance && rows[rows.indexOf(latest) + 1]
+      if (next) {
+        if (activeBeatId || queryChapterId) setSearchParams({}, { replace: true })
+        setSelectedId(next.id)
+        applyDraft(next)
+        assistantPanel.current?.scrollTo({ top: 0 })
+      } else applyDraft(latest)
+    } else setAdoptionNotice('改稿已保存，编辑器保留了新的本地修改。请对照历史版本处理。')
+  }
+
+  const nextNumber = (chapters.at(-1)?.position ?? -1) + 2
+  const newChapter = {
+    label: `写入为新${unit}（${chapterNumber(formatType, nextNumber)}）`,
+    write: async (source: Chapter, prose: string, readerState?: unknown) => {
+      if (source.id !== draftRef.current?.id || source.project_id !== projectId) throw new Error('目标章节已切换。')
+      const row = await post<Chapter>(`/api/projects/${projectId}/chapters`, {
+        adopt: { sourceId: source.id, baseRevision: source.revision, number: nextNumber, formatType,
+          beatId: activeBeatId || undefined, prose, readerState },
+      })
+      setChapters(rows => [...rows, row])
+      void reloadProjects().catch(reportError)
+      if (activeBeatId) setBeats(rows => rows.map(b => b.id === activeBeatId ? { ...b, chapter_id: row.id } : b))
+      if (draftRef.current?.id === source.id && snapshotOf(draftRef.current) === savedSnapshotRef.current) {
+        setSelectedId(row.id)
+        applyDraft(row)
+        setSearchParams({}, { replace: true })
+        void api<Volume[]>(`/api/projects/${projectId}/volumes`).then(setVolumes).catch(reportError)
+      } else setAdoptionNotice(`已写入「${row.title}」，当前编辑内容已保留。`)
+      return row
+    },
+  }
+  if (loadError) return <EmptyState icon={<BookOpen />} title="无法载入写作目标" text={loadError}
+    action={<Button onClick={() => navigate('/storyline')}>返回故事线</Button>} />
+  if (activeBeatId && beat?.id !== activeBeatId) return <LoadingState label="正在读取节拍…" />
+  if (activeBeatId && beat && !beat.chapter_id) return <EmptyState icon={<BookOpen />}
+    title={`「${beat.title}」尚未绑定${unit}`} text="创建专属写作位置，并从节拍的目标、冲突和转折生成细纲。"
+    action={<Button onClick={async () => {
+      await post(`/api/projects/${projectId}/beats/${beat.id}/chapter`, {})
+      await load()
+    }}>创建并绑定专属{unit}</Button>} />
+  if (initializing) return <LoadingState label="正在准备世界观和开篇节拍…" />
+  if (!chapters.length) return <EmptyState icon={<BookOpen />} title={`还没有${unit}`} text="创建后即可开始写作。" action={<Button onClick={addChapter}>创建首个{unit}</Button>} />
+  const showRail = railOpen && !focusMode
+  return <div className={`writing-layout ${focusMode ? 'is-zen' : ''} ${panelOpen ? 'ai-open' : 'ai-closed'} ${panelPinned ? 'ai-pinned' : 'ai-floating'} ${showRail ? '' : 'rail-closed'}`}>
+    <div className="studio-bar">
+      <IconButton label={showRail ? '收起章节目录' : '展开章节目录'} aria-expanded={showRail} onClick={() => {
+        setRailOpen(!showRail)
+        localStorage.setItem('novelweaver.rail', showRail ? '0' : '1')
+        setFocusMode(false)
+      }}>{showRail ? <PanelLeftClose size={17} /> : <PanelLeftOpen size={17} />}</IconButton>
+      <div className="layout-modes" role="group" aria-label="写作布局">
+        {([['正文优先', 38], ['均衡双栏', 50], ['副驾宽屏', 60]] as const).map(([label, ratio]) =>
+          <button key={label} aria-label={label} title={`${label} · ${100 - ratio}/${ratio}`}
+            aria-pressed={panelOpen && panelPinned && split === ratio}
+            onClick={() => setLayout(ratio)}>{label}</button>)}
+      </div>
+      {draft && !showRail && <div className="chapter-nav-mobile"><IconButton label="新建章节" onClick={addChapter}><FilePlus2 size={16} /></IconButton><IconButton label="上一章" disabled={!prevChapter} onClick={() => prevChapter && void selectChapter(prevChapter.id)}><ChevronLeft size={16} /></IconButton><select value={draft.id} onChange={(event) => void selectChapter(event.target.value)} aria-label="跳转章节">{chapters.map((chapter) => <option key={chapter.id} value={chapter.id}>{String(chapter.position + 1).padStart(2, '0')} {chapter.title}</option>)}</select><IconButton label="下一章" disabled={!nextChapter} onClick={() => nextChapter && void selectChapter(nextChapter.id)}><ChevronRight size={16} /></IconButton></div>}
+      {!panelOpen && <IconButton label="打开创作副驾" onClick={() => { setFocusMode(false); setPanelOpen(true) }}><Sparkles size={18} /></IconButton>}
+    </div>
+    <div className="studio-body">
     <aside className="chapter-rail">
-      <header><div><strong>卷与章节</strong><span>{bookmarkedOnly ? `${visibleChapters.length}/${chapters.length}` : chapters.length}</span></div><IconButton label="新建卷" onClick={() => setVolumeOpen(true)}><FolderPlus size={16} /></IconButton><IconButton label={bookmarkedOnly ? '显示全部章节' : '仅看书签'} className={bookmarkedOnly ? 'active' : ''} onClick={() => setBookmarkedOnly((value) => !value)}><Filter size={16} /></IconButton><IconButton label={draft ? '在当前章后新建' : '新建章节'} onClick={addChapter}><FilePlus2 size={17} /></IconButton></header>
-      <div className="chapter-rail-list volume-tree">{volumeGroups.map(({ volume, chapters: volumeChapters }) => <section key={volume.id} className="volume-group"><div className="volume-row"><button onClick={() => setCollapsedVolumes((current) => { const next = new Set(current); next.has(volume.id) ? next.delete(volume.id) : next.add(volume.id); return next })}>{collapsedVolumes.has(volume.id) ? <ChevronRight size={14} /> : <ChevronDown size={14} />}<div><strong>{volume.title}</strong><small>{volumeChapters.length} 章 · {Number(volume.character_count || 0).toLocaleString()} 字</small></div></button><IconButton label={`编辑${volume.title}`} onClick={() => setEditingVolume({ ...volume })}><Pencil size={13} /></IconButton></div>{!collapsedVolumes.has(volume.id) && volumeChapters.map((chapter) => <button key={chapter.id} className={`${chapter.id === selectedId ? 'active' : ''} importance-${chapter.importance}`} onClick={() => void selectChapter(chapter.id)}><span>{String(chapter.position + 1).padStart(2, '0')}</span><div><strong>{chapter.bookmarked ? <BookmarkCheck size={11} /> : null}{chapter.title}</strong><small>{chapter.content.replace(/\s/g, '').length.toLocaleString()} 字 · {chapter.pov || '未定视角'}{chapter.importance !== 'normal' ? ` · ${chapter.importance === 'critical' ? '关键' : '重要'}` : ''}</small></div><ChevronRight size={15} /></button>)}</section>)}</div>
+      <header><div><strong>{isGame ? '主线与任务节点' : isScriptFormat ? '幕与场次' : '卷与章节'}</strong><span>{bookmarkedOnly ? `${visibleChapters.length}/${chapters.length}` : chapters.length}</span></div><IconButton label="新建卷" onClick={() => setVolumeOpen(true)}><FolderPlus size={16} /></IconButton><IconButton label={bookmarkedOnly ? '显示全部章节' : '仅看书签'} className={bookmarkedOnly ? 'active' : ''} onClick={() => setBookmarkedOnly((value) => !value)}><Filter size={16} /></IconButton><IconButton label={draft ? '在当前章后新建' : '新建章节'} onClick={addChapter}><FilePlus2 size={17} /></IconButton></header>
+      <div className="chapter-rail-list volume-tree">{volumeGroups.map(({ volume, chapters: volumeChapters }) => <section key={volume.id} className="volume-group"><div className="volume-row"><button onClick={() => setCollapsedVolumes((current) => { const next = new Set(current); next.has(volume.id) ? next.delete(volume.id) : next.add(volume.id); return next })}>{collapsedVolumes.has(volume.id) ? <ChevronRight size={14} /> : <ChevronDown size={14} />}<div><strong>{volume.title}</strong><small>{volumeChapters.length} {isGame ? '个任务' : isScriptFormat ? '场' : '章'} · {Number(volume.character_count || 0).toLocaleString()} 字</small></div></button><IconButton label={`编辑${volume.title}`} onClick={() => setEditingVolume({ ...volume })}><Pencil size={13} /></IconButton></div>{!collapsedVolumes.has(volume.id) && volumeChapters.map((chapter) => <button key={chapter.id} className={`${chapter.id === selectedId ? 'active' : ''} importance-${chapter.importance}`} onClick={() => void selectChapter(chapter.id)}><span>{String(chapter.position + 1).padStart(2, '0')}</span><div><strong>{chapter.bookmarked ? <BookmarkCheck size={11} /> : null}{chapter.title}</strong><small>{chapter.content.replace(/\s/g, '').length.toLocaleString()} 字 · {chapter.pov || '未定视角'}{chapter.importance !== 'normal' ? ` · ${chapter.importance === 'critical' ? '关键' : '重要'}` : ''}</small></div><ChevronRight size={15} /></button>)}</section>)}</div>
     </aside>
+    <div className="writing-panes" ref={panes}>
     <section className="editor-pane">
       {draft && <>
-        <header className="editor-toolbar"><div className="crumb">正文 <ChevronRight size={14} /> <span>{draft.title}</span></div><div className="chapter-nav-mobile"><IconButton label="新建章节" onClick={addChapter}><FilePlus2 size={16} /></IconButton><IconButton label="上一章" disabled={!prevChapter} onClick={() => prevChapter && void selectChapter(prevChapter.id)}><ChevronLeft size={16} /></IconButton><select value={draft.id} onChange={(event) => void selectChapter(event.target.value)} aria-label="跳转章节">{chapters.map((chapter) => <option key={chapter.id} value={chapter.id}>{String(chapter.position + 1).padStart(2, '0')} {chapter.title}</option>)}</select><IconButton label="下一章" disabled={!nextChapter} onClick={() => nextChapter && void selectChapter(nextChapter.id)}><ChevronRight size={16} /></IconButton></div><div className="editor-actions"><Badge tone={draft.status === 'revised' ? 'teal' : 'neutral'}>{draft.status === 'revised' ? '已修订' : '草稿'}</Badge>{draft.content_hash && draft.analyzed_hash && draft.content_hash !== draft.analyzed_hash && <button className="stale-chip" onClick={() => navigate('/analysis')} title="本章正文已修改，人物/事件/事实仍基于旧稿；到分析中心重新分析后解除">分析基于旧稿</button>}<span className="save-state">{saved && <><Check size={14} /> 已保存</>}</span><IconButton label={focusMode ? '退出专注写作' : '专注写作（隐藏细纲与表单，只留正文）'} className={focusMode ? 'active' : ''} onClick={() => setFocusMode((v) => !v)}><Maximize2 size={17} /></IconButton><IconButton label="阅读设置（字号/行距/宽度）" onClick={() => setReaderOpen(true)}><Type size={17} /></IconButton><IconButton label="历史版本" onClick={openHistory}><History size={17} /></IconButton><IconButton label={draft.bookmarked ? '取消书签' : '添加书签'} className={draft.bookmarked ? 'active' : ''} onClick={() => updateMark({ bookmarked: !draft.bookmarked })}>{draft.bookmarked ? <BookmarkCheck size={17} /> : <Bookmark size={17} />}</IconButton><IconButton label={draft.excluded ? '本章已设为保留但不导出' : '保留本章但不导出（备用稿）'} className={draft.excluded ? 'active' : ''} onClick={() => updateMark({ excluded: !draft.excluded })} title="保留在项目中、但不进入导出稿件"><EyeOff size={17} /></IconButton><Button variant="secondary" onClick={save} disabled={saving}>{saving ? <Loader2 className="spin" size={15} /> : <Save size={15} />} 保存</Button><IconButton label="删除当前章节" className="danger-icon" onClick={() => setDeleteOpen(true)}><Trash2 size={17} /></IconButton></div></header>
-        {!focusMode && <div className="editor-meta">{localDraftNotice && <div className="local-draft-notice"><span>检测到 {localDraftNotice.savedAt ? new Date(localDraftNotice.savedAt).toLocaleString('zh-CN') : ''} 的本地草稿与服务器正文不同（可能来自一次未完成的保存）。</span><Button variant="secondary" onClick={localDraftNotice.restore}>恢复本地草稿</Button><Button variant="ghost" onClick={() => { if (draft) { clearMirror(draft.id); } setLocalDraftNotice(null) }}>丢弃</Button></div>}<Input className="chapter-title-input" value={draft.title} onChange={(event) => { setDraft({ ...draft, title: event.target.value }); setChapters((rows) => rows.map((row) => row.id === draft.id ? { ...row, title: event.target.value } : row)) }} /><div className="chapter-facts"><label><span>所属卷</span><select className="input" value={draft.volume_id || ''} onChange={(event) => moveChapter(event.target.value)}>{volumes.map((volume) => <option key={volume.id} value={volume.id}>{volume.title}</option>)}</select></label><label><span>视角</span><Input value={draft.pov} onChange={(event) => setDraft({ ...draft, pov: event.target.value })} placeholder="未指定" /></label><label><span>目标</span><div><Target size={14} /><Input type="number" value={draft.target_words} onChange={(event) => setDraft({ ...draft, target_words: Number(event.target.value) })} /></div></label><label><span>重要性</span><select className="input importance-select" value={draft.importance} onChange={(event) => updateMark({ importance: event.target.value as Chapter['importance'] })}><option value="normal">普通</option><option value="important">重要</option><option value="critical">关键</option></select></label><span>{wordCount.toLocaleString()} 字</span></div><div className="summary-row"><Textarea className="summary-input" value={draft.summary} onChange={(event) => setDraft({ ...draft, summary: event.target.value })} placeholder="用一两句话记录本章的信息增量和状态变化……" rows={2} /><Button variant="secondary" className="summary-ai" onClick={rewriteSummary} disabled={summarizing || !draft.content.trim()} title="用模型重写本章摘要">{summarizing ? <Loader2 className="spin" size={14} /> : <Sparkles size={14} />} AI 摘要</Button></div>{summaryNotice && <p className="summary-notice">{summaryNotice}</p>}</div>}
-        {!focusMode && <section className={`chapter-outline ${outlineExpanded ? 'expanded' : ''}`}><header><button onClick={() => setOutlineExpanded((value) => !value)}>{outlineExpanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />}<ListTree size={15} /><strong>本章细纲</strong>{draft.detailed_outline ? (draft.outline_source ? <Badge tone="teal">由全书大纲拆分</Badge> : <Badge>手写细纲</Badge>) : <Badge tone="amber">还没有细纲</Badge>}</button>{outlineExpanded && <Button variant="ghost" onClick={() => setOutlineEditing((value) => !value)}><Pencil size={13} /> {outlineEditing ? '预览' : '编辑'}</Button>}{!draft.detailed_outline && !outlineEditing && <Button variant="ghost" onClick={() => setOutlineEditing(true)}><Pencil size={13} /> 手写细纲</Button>}</header>{outlineExpanded && <div>{outlineEditing ? <><Textarea rows={16} value={draft.detailed_outline} onChange={(event) => setDraft({ ...draft, detailed_outline: event.target.value })} placeholder="先手写构思，或用右侧创作 Agent 生成——写好后点保存细纲。" /><Button onClick={saveDetailedOutline}><Save size={14} /> 保存细纲</Button></> : draft.detailed_outline ? <MarkdownLike text={draft.detailed_outline} /> : <p className="outline-empty-hint">还没有细纲。<Button variant="ghost" onClick={() => setOutlineEditing(true)}><Pencil size={13} /> 手写</Button>或用右侧创作 Agent 生成。</p>}</div>}</section>}
-        <Textarea className={`manuscript-editor ${focusMode ? 'focus-mode' : ''}`} style={{ fontSize: reader.fontSize, lineHeight: reader.lineHeight, maxWidth: reader.width }} value={draft.content} onSelect={(event) => captureSelection(event.currentTarget)} onChange={(event) => setDraft({ ...draft, content: event.target.value })} placeholder="从一个正在发生的动作开始……" spellCheck={false} />
-        <footer className="editor-footer"><span>目标完成度 {Math.min(Math.round(wordCount / draft.target_words * 100), 100)}%</span><div className="mini-progress"><i style={{ width: `${Math.min(wordCount / draft.target_words * 100, 100)}%` }} /></div><span>{autosave === 'saving' || saving ? '自动保存中…' : autosave === 'pending' ? '有未保存更改' : autosave === 'error' ? '自动保存失败' : autosave === 'copied' ? '正文已复制到剪贴板' : '已自动保存'}</span>{autosave === 'error' && <><Button variant="secondary" onClick={() => void save()}><RotateCcw size={13} /> 立即重试保存</Button><Button variant="ghost" onClick={() => { void navigator.clipboard?.writeText(draft.content); setAutosave('copied') }} title="把本章全文复制到剪贴板，防止丢失"><Copy size={13} /> 复制正文</Button></>}</footer>
+        <header className="editor-toolbar"><div className="editor-actions">
+          <Button onClick={() => {
+            setFocusMode(false)
+            setPanelOpen(true)
+            setCopilotTab('super')
+            superAgent.current?.generate()
+            requestAnimationFrame(() => {
+              assistantPanel.current?.scrollTo({ top: 0 })
+              assistantPanel.current?.scrollIntoView({ block: 'nearest' })
+            })
+          }}>✨ 一键写本章</Button>
+          <Badge tone={draft.status === 'revised' ? 'teal' : 'neutral'}>{draft.status === 'revised' ? '已修订' : '草稿'}</Badge>{draft.content_hash && draft.content_hash !== draft.analyzed_hash && <button className="stale-chip" onClick={() => navigate('/analysis')} title="本章正文已修改，人物/事件/事实仍基于旧稿；到分析中心重新分析后解除">分析基于旧稿</button>}<span className="save-state">{saved && <><Check size={14} /> 已保存</>}</span><IconButton label="阅读设置（字号/行距/宽度）" onClick={() => setReaderOpen(true)}><Type size={17} /></IconButton><IconButton label="历史版本" onClick={openHistory}><History size={17} /></IconButton><IconButton label={draft.bookmarked ? '取消书签' : '添加书签'} className={draft.bookmarked ? 'active' : ''} onClick={() => updateMark({ bookmarked: !draft.bookmarked })}>{draft.bookmarked ? <BookmarkCheck size={17} /> : <Bookmark size={17} />}</IconButton><IconButton label={draft.excluded ? '本章已设为保留但不导出' : '保留本章但不导出（备用稿）'} className={draft.excluded ? 'active' : ''} onClick={() => updateMark({ excluded: !draft.excluded })} title="保留在项目中、但不进入导出稿件"><EyeOff size={17} /></IconButton><Button variant="secondary" {...tooltip('保存')} onClick={save} disabled={saving}>{saving ? <Loader2 className="spin" size={15} /> : <Save size={15} />} 保存</Button><IconButton label="删除当前章节" className="danger-icon" onClick={() => setDeleteOpen(true)}><Trash2 size={17} /></IconButton></div>
+          <IconButton className="zen-enter" label="禅模式" onClick={() => zen(true)}><Maximize2 size={17} /></IconButton>
+        </header>
+        {focusMode && <button className="zen-exit" onClick={() => zen(false)}>退出禅模式 <kbd>Esc</kbd></button>}
+        {!focusMode && <div className="editor-meta">{localDraftNotice && <div className="local-draft-notice"><span>检测到 {localDraftNotice.savedAt ? new Date(localDraftNotice.savedAt).toLocaleString('zh-CN') : ''} 的本地草稿与服务器正文不同（可能来自一次未完成的保存）。</span><Button variant="secondary" onClick={localDraftNotice.restore}>恢复本地草稿</Button><Button variant="ghost" onClick={() => { if (draft) { clearMirror(draft.id); } setLocalDraftNotice(null) }}>丢弃</Button></div>}
+          <div className="chapter-heading">
+            <Input className="chapter-title-input" aria-label="章节标题" value={draft.title} onChange={(event) => { setDraft({ ...draft, title: event.target.value }) }} />
+            <span className="chapter-stats">
+              <span>{volumes.find(v => v.id === draft.volume_id)?.title || '未分卷'} · 视角 {draft.pov || '未指定'}</span>
+              {wordCount.toLocaleString()} / {draft.target_words.toLocaleString()} 字
+            </span>
+            <button aria-expanded={metaOpen} aria-controls="chapter-properties" onClick={() => setMetaOpen(!metaOpen)}>
+              属性与摘要 {metaOpen ? '▴' : '▾'}
+            </button>
+          </div>
+          <div id="chapter-properties" className="chapter-drawer" inert={!metaOpen}><div>
+          <div className="chapter-facts"><label><span>所属卷</span><select className="input" value={draft.volume_id || ''} onChange={(event) => moveChapter(event.target.value)}>{volumes.map((volume) => <option key={volume.id} value={volume.id}>{volume.title}</option>)}</select></label><label><span>视角</span><Input value={draft.pov} onChange={(event) => setDraft({ ...draft, pov: event.target.value })} placeholder="未指定" /></label><label><span>目标</span><div><Target size={14} /><Input type="number" value={draft.target_words} onChange={(event) => setDraft({ ...draft, target_words: Number(event.target.value) })} /></div></label><label><span>重要性</span><select className="input importance-select" value={draft.importance} onChange={(event) => updateMark({ importance: event.target.value as Chapter['importance'] })}><option value="normal">普通</option><option value="important">重要</option><option value="critical">关键</option></select></label></div><div className="summary-row"><Textarea className="summary-input" value={draft.summary} onChange={(event) => setDraft({ ...draft, summary: event.target.value })} placeholder="用一两句话记录本章的信息增量和状态变化……" rows={2} /><Button variant="secondary" className="summary-ai" onClick={rewriteSummary} disabled={summarizing || saving || wordCount < 40} title={wordCount < 40 ? '正文至少需要 40 字' : '用模型重写本章摘要'}>{summarizing ? <Loader2 className="spin" size={14} /> : <Sparkles size={14} />} AI 摘要</Button>{summarizing && <Button variant="ghost" onClick={summaryActivity.pause}>暂停并重新编辑</Button>}</div>{summaryNotice && <p className="summary-notice">{summaryNotice}</p>}
+          </div></div>
+        </div>}
+        {!focusMode && <section className={`chapter-outline ${outlineExpanded ? 'expanded' : ''}`}><header><button aria-expanded={outlineExpanded} onClick={() => setOutlineExpanded((value) => !value)}>{outlineExpanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />}<ListTree size={15} /><strong>本章细纲</strong>{draft.detailed_outline ? (draft.outline_source ? <Badge tone="teal">由全书大纲拆分</Badge> : <Badge>已有细纲</Badge>) : <Badge tone="amber">还没有细纲</Badge>}</button>{outlineExpanded && <Button variant="ghost" onClick={() => setOutlineEditing((value) => !value)}><Pencil size={13} /> {outlineEditing ? '预览' : '编辑'}</Button>}{!draft.detailed_outline && !outlineEditing && <Button variant="ghost" onClick={() => { setOutlineExpanded(true); setOutlineEditing(true) }}><Pencil size={13} /> 手写细纲</Button>}</header>{outlineExpanded && <div>
+          {draft.volume_title && <p className="outline-context">{draft.volume_title} · {volumes.find(v => v.id === draft.volume_id)?.summary || '暂无卷摘要'}</p>}
+          {beat && <p className="outline-context">节拍 · {beat.title}　{[beat.goal, beat.conflict, beat.turn].filter(Boolean).join(' · ')}</p>}
+          {outlineEditing ? <><Textarea rows={16} value={draft.detailed_outline} onChange={(event) => setDraft({ ...draft, detailed_outline: event.target.value })} placeholder="先手写构思，或用右侧创作 Agent 生成——写好后点保存细纲。" /><Button onClick={saveDetailedOutline}><Save size={14} /> 保存细纲</Button></> : draft.detailed_outline ? <MarkdownLike text={draft.detailed_outline} /> : <p className="outline-empty-hint">还没有细纲。<Button variant="ghost" onClick={() => { setOutlineExpanded(true); setOutlineEditing(true) }}><Pencil size={13} /> 手写</Button>或用右侧创作 Agent 生成。</p>}</div>}</section>}
+        {hasScriptPreview && scriptPreview ? <div className="script-manuscript" style={{ fontSize: reader.fontSize, maxWidth: reader.width }}><ScriptPreview game={isGame} text={draft.content} /></div> :
+        <div className="manuscript-wrap">
+        <Textarea ref={editor} aria-label="正文" className={`manuscript-editor ${focusMode ? 'focus-mode' : ''} ${isScriptFormat || isGame ? 'script-mode' : ''}`} style={{ fontSize: reader.fontSize, lineHeight: reader.lineHeight, maxWidth: reader.width }} value={draft.content} onSelect={event => { if (!('onselectionchange' in event.currentTarget)) captureSelection(event.currentTarget) }}
+          onBlur={event => { if (!event.relatedTarget?.closest('.selection-bar')) setBarVisible(false) }}
+          onKeyDown={event => {
+            if (event.key === 'Escape' && barVisible && !event.nativeEvent.isComposing) {
+              event.stopPropagation()
+              setBarVisible(false)
+            }
+          }}
+          onChange={event => {
+            setBarVisible(false); setPassage(undefined)
+            setDraft({ ...draft, content: event.target.value })
+          }} placeholder={isGame ? '# 场景ID：SCN_01\n# 场景名称：…\n# 前置条件：无\n# 场上角色：…\n\n[演出：背景 -> 地点]\n角色（表情）：对白…' : isScriptFormat ? '场1. 内 地点 夜\n\n动作描写（仅写镜头可见、声音可闻）...\n\n角色名\n（表演提示）\n台词...' : '从一个正在发生的动作开始……'} spellCheck={false} />
+        <SelectionActions key={draft.id} projectId={projectId} editor={editor} prepare={prepareDraft}
+          passage={barVisible && passage?.chapterId === draft.id ? passage : null}
+          hide={() => setBarVisible(false)}
+          replace={(record, text) => void replacePassage(record, text)}
+          revise={() => {
+            flushSync(() => { setFocusMode(false); setPanelOpen(true); setCopilotTab('revise') })
+            assistantPanel.current?.scrollTo({ top: 0 })
+            revision.current?.startSelection()
+          }} />
+        </div>}
+        {adoptionNotice && (!focusMode || autosave === 'error') && <p role="status" className="adoption-notice">{adoptionNotice}</p>}
+        <footer className={hasScriptPreview ? "editor-footer script-footer" : "editor-footer"}>{!focusMode && hasScriptPreview && <Button variant="ghost" onClick={() => setScriptPreview(v => !v)}>{scriptPreview ? '编辑' + scriptLabel : scriptLabel + '预览'}</Button>}<span>{focusMode ? `${wordCount.toLocaleString()} / ${draft.target_words.toLocaleString()} 字` : `目标完成度 ${Math.min(Math.round(wordCount / draft.target_words * 100), 100)}%`}</span><div className="mini-progress"><i style={{ width: `${Math.min(wordCount / draft.target_words * 100, 100)}%` }} /></div><span>{autosave === 'saving' || saving ? '自动保存中…' : autosave === 'pending' ? '有未保存更改' : autosave === 'error' ? '自动保存失败' : autosave === 'copied' ? '正文已复制到剪贴板' : '已自动保存'}</span>{autosave === 'error' && <><Button variant="secondary" onClick={() => void save()}><RotateCcw size={13} /> 立即重试保存</Button><Button variant="ghost" onClick={async () => { await copyText(draft.content); setAutosave('copied') }} title="把本章全文复制到剪贴板，防止丢失"><Copy size={13} /> 复制正文</Button></>}</footer>
       </>}
     </section>
-    {panelOpen ? <aside className="ai-panel"><header><div><WandSparkles size={18} /><div><strong>创作 Agent</strong><span>{panelPinned ? '已固定在写作区' : '悬浮面板'}</span></div></div><span className="agent-panel-actions"><IconButton label={panelPinned ? '取消固定助手' : '固定助手'} onClick={() => setPanelPinned((value) => !value)}>{panelPinned ? <Pin size={17} /> : <PinOff size={17} />}</IconButton><IconButton label="收起助手" onClick={() => setPanelOpen(false)}><PanelRightClose size={18} /></IconButton></span></header>
+    {panelOpen && panelPinned && <div className="studio-splitter" role="separator" tabIndex={0}
+      aria-orientation="vertical" aria-valuemin={32} aria-valuemax={70} aria-valuenow={split}
+      {...tooltip('拖动或按左右键调整副驾宽度，双击恢复均衡')}
+      onPointerDown={event => event.currentTarget.setPointerCapture(event.pointerId)}
+      onPointerMove={event => {
+        if (!event.currentTarget.hasPointerCapture(event.pointerId) || !panes.current) return
+        const rect = panes.current.getBoundingClientRect()
+        resize(100 * (rect.right - event.clientX - event.currentTarget.offsetWidth / 2) / rect.width)
+      }}
+      onDoubleClick={() => setSplit(50)}
+      onKeyDown={e => {
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+          e.preventDefault()
+          const rect = panes.current?.getBoundingClientRect()
+          if (rect) {
+            const current = (rect.right - e.currentTarget.getBoundingClientRect().right) / rect.width
+            resize(current * 100 + (e.key === 'ArrowLeft' ? 2 : -2))
+          }
+        }
+      }}><GripVertical size={14} /></div>}
+    <aside ref={assistantPanel} hidden={!panelOpen} className="ai-panel" style={{ flexBasis: split + '%' }}><header><div><WandSparkles size={18} /><div><strong>Super Agent 副驾</strong><span>{panelPinned ? '已固定在写作区' : '悬浮面板'}</span></div></div><span className="agent-panel-actions"><IconButton label={panelPinned ? '取消固定助手' : '固定助手'} onClick={() => setPanelPinned((value) => !value)}>{panelPinned ? <Pin size={17} /> : <PinOff size={17} />}</IconButton><IconButton label="收起助手" onClick={() => setPanelOpen(false)}><PanelRightClose size={18} /></IconButton></span></header>
+      <div className="copilot-tabs" role="group" aria-label="写作助手">
+        <button aria-pressed={copilotTab === 'super'} className={copilotTab === 'super' ? 'active' : ''} onClick={() => setCopilotTab('super')}>双视角创作</button>
+        <button aria-pressed={copilotTab === 'revise'} className={copilotTab === 'revise' ? 'active' : ''} onClick={() => setCopilotTab('revise')}>局部改稿</button>
+        <button aria-pressed={copilotTab === 'classic'} className={copilotTab === 'classic' ? 'active' : ''} onClick={() => setCopilotTab('classic')}>任务/经典</button>
+      </div>
+      <div style={{ display: copilotTab === 'super' ? 'contents' : 'none' }}>
+        <SuperAgentCopilot key={JSON.stringify([draft?.id, beat?.id, formatType])} ref={superAgent}
+          projectId={projectId} chapter={draft} formatType={formatType} beat={beat} newChapter={newChapter}
+          prepare={prepareDraft} onCommitted={refreshAfterCommit} hasNext={Boolean(nextChapter)}
+          autoWrite={autoWrite} setAutoWrite={setAutoWrite} />
+      </div>
+      <CopilotPanel visible={copilotTab === 'revise'}>{draft && <HarnessPanel ref={revision} key={draft.id} projectId={projectId} chapter={draft} selection={passage?.chapterId === draft.id ? passage : null} prepare={prepareDraft} onChanged={refreshAfterCommit} />}</CopilotPanel>
+      <CopilotPanel visible={copilotTab === 'classic'}><TaskPanel beat={beat} newChapter={newChapter} key={draft?.id} prepare={prepareDraft} onSaved={refreshAfterCommit} onRevise={() => setCopilotTab('revise')} projectId={projectId} chapter={draft} /></CopilotPanel>
+      {copilotTab === 'classic' && <>
       <div className="agent-context"><span>上下文</span><Badge tone="teal">当前章节</Badge><Badge>人物状态</Badge><Badge>活跃剧情线</Badge><Badge>相关原文</Badge></div>
       <div className="agent-tabs"><button className={task === 'chapter_outline' ? 'active' : ''} onClick={() => setTask('chapter_outline')}>章节细纲</button><button className={task === 'prose' ? 'active' : ''} onClick={() => setTask('prose')}>正文草稿</button></div>
       {task === 'chapter_outline' && <div className="workshop-steps">{[['scan', '扫描'], ['motivation', '动机'], ['conflict', '冲突'], ['scenes', '场景'], ['check', '检查']].map(([value, label], index) => <button key={value} className={workshopStage === value ? 'active' : ''} onClick={() => chooseStage(value)}><span>{index + 1}</span>{label}</button>)}</div>}
       <div className="quick-actions">{quickActions.map((action) => <button key={action.key} className="quick-action" onClick={() => runQuickAction(action)} title={action.scope}>{action.label}</button>)}</div>
         {actionScope && <p className="action-scope">本次范围：{actionScope}。可直接生成，或修改下方要求。</p>}
-        <div className="agent-compose"><Textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} rows={5} /><div className="generation-gate"><Button variant="secondary" onClick={previewContext} disabled={previewing || !prompt.trim()}>{previewing ? <Loader2 className="spin" size={16} /> : <Eye size={16} />} {previewing ? '计算中…' : '预览生成依据'}</Button><Button onClick={generate} disabled={generating || !prompt.trim() || !contextReport}>{generating ? <Loader2 className="spin" size={16} /> : <Sparkles size={16} />} {generating ? '正在生成…' : variants.length ? `再生成一版（${variantLabel(variants.length)}）` : '确认并生成'}</Button></div>{generateError && <p className="generate-error">{generateError}</p>}</div>
+        <div className="agent-compose">
+          {generating && <Button variant="secondary" onClick={activity.pause}>暂停并重新编辑</Button>}
+          {partial && <><Textarea aria-label="未核验的生成片段" rows={6} disabled={generating} value={partial} onChange={e => setPartial(e.target.value)} />
+            {!generating && <Button variant="ghost" onClick={() => { setPrompt(value => value + '\n参考片段：\n' + partial); setPartial('') }}>加入要求重新生成</Button>}</>}
+          <Textarea value={draft && prompt === defaultPrompt ? effectivePrompt(draft) : prompt} onChange={(event) => setPrompt(event.target.value)} rows={5} /><div className="generation-gate"><Button variant="secondary" onClick={previewContext} disabled={previewing || generating || (task !== 'prose' && !prompt.trim())}>{previewing ? <Loader2 className="spin" size={16} /> : <Eye size={16} />} {previewing ? '计算中…' : '预览生成依据'}</Button><Button onClick={generate} disabled={generating || variants.length >= 3 || (task !== 'prose' && !prompt.trim())}>{generating ? <Loader2 className="spin" size={16} /> : <Sparkles size={16} />} {generating ? '正在生成…' : variants.length >= 3 ? '已满 3 版，请先清空' : variants.length ? `再生成一版（${variantLabel(variants.length)}）` : '一键生成'}</Button></div>{generateError && <p className="generate-error">{generateError}</p>}</div>
       {precheckIssues && precheckIssues.length > 0 && <div className="precheck-box"><header><ShieldAlert size={14} /><strong>生成前提示（{precheckIssues.length}）</strong></header><ul>{precheckIssues.slice(0, 3).map((issue, index) => <li key={index}><strong>{issue.title}</strong><span>{issue.description}</span></li>)}</ul>{precheckIssues.length > 3 && <small>其余 {precheckIssues.length - 3} 条可在审查中心查看。提示不阻止生成。</small>}</div>}
       {contextReport && <div className="context-preview"><header><strong>本次生成依据</strong><span>{contextReport.estimatedTokens.toLocaleString()} / {contextReport.tokenBudget.toLocaleString()} tokens</span></header><p>已纳入 {contextReport.included.length} 项；因预算裁剪 {contextReport.trimmed.length} 项。</p><div>{contextReport.included.slice(0, 8).map((item) => <span key={`${item.kind}-${item.label}`}>{item.label}</span>)}</div></div>}
-      <div className="agent-result">{currentResult ? <>
-        {variants.length > 1 && <div className="variant-tabs">{variants.map((item, index) => <button key={index} className={index === activeVariant ? 'active' : ''} onClick={() => setActiveVariant(index)}>{variantLabel(index)}</button>)}<Button variant="ghost" className="variant-clear" onClick={discardVariants} disabled={generating}>丢弃全部</Button></div>}
+      <div className="agent-result">{generating && !currentResult?.output ? <LoadingState label="正在整理写作建议" /> : currentResult ? <>
+        {variants.length > 0 && <div className="variant-tabs">{variants.map((item, index) => <button key={index} className={index === activeVariant ? 'active' : ''} onClick={() => setActiveVariant(index)}>{variantLabel(index)}</button>)}<Button variant="ghost" className="variant-clear" onClick={discardVariants} disabled={generating}>丢弃全部</Button></div>}
+        {currentResult.verification?.hints?.map((hint, i) => <p key={i} className="correction-note">{hint}</p>)}
         <div className="result-meta"><span>{currentResult.model || (generating ? '正在生成…' : '')}</span><span>{currentResult.citations.length} 条记忆证据</span></div>
-        <div style={{ fontSize: reader.fontSize - 1, lineHeight: reader.lineHeight }}><MarkdownLike text={currentResult.output || (generating ? '…' : '')} citations={currentResult.citations} /></div>
-        {currentResult.task === 'chapter_outline' || task === 'chapter_outline'
-          ? <Button variant="secondary" disabled={generating || !currentResult.output.trim()} onClick={() => { if (!draft) return; const cleaned = cleanAdoptable(currentResult.output); setDraft({ ...draft, detailed_outline: cleaned }); setOutlineEditing(true); setAdoptionNotice('已放入「本章细纲」编辑框，确认无误后点保存细纲落盘。') }}>放入「本章细纲」</Button>
-          : <><Button variant="secondary" onClick={appendResult} disabled={generating || !currentResult.output.trim() || currentResult.chapterId !== draft?.id || Boolean(currentResult?.generationId && adoptedIdsRef.current.has(currentResult.generationId))} title={currentResult.chapterId !== draft?.id ? '该结果属于其他章节，切换回去再采纳' : Boolean(currentResult?.generationId && adoptedIdsRef.current.has(currentResult.generationId)) ? '该版本已追加' : ''}>{currentResult?.generationId && adoptedIdsRef.current.has(currentResult.generationId) ? '已追加' : `追加「${variantLabel(activeVariant)}」到正文`}</Button>{selection && <Button variant="secondary" onClick={replaceSelection} disabled={generating || !currentResult.output.trim()} title="把生成结果替换到正文中选中的段落位置">替换选中段落</Button>}{undoAdoptRef.current && <Button variant="ghost" onClick={undoAdoption}>撤销采纳</Button>}</>}
-        {adoptionNotice && <p className={`adoption-notice ${adoptionNotice.includes('保存到服务端失败') ? 'error' : ''}`}>{adoptionNotice}</p>}
-      </> : <div className="agent-placeholder"><Sparkles size={22} /><p>生成结果会出现在这里。可生成多个版本并排对比，再挑选追加。所有新增事实仍需在审查台确认。</p></div>}</div>
-    </aside> : <button className="open-ai-panel" onClick={() => setPanelOpen(true)} title="打开创作 Agent"><Sparkles size={19} /></button>}
+        <div style={{ fontSize: reader.fontSize - 1, lineHeight: reader.lineHeight }}>{hasScriptPreview && currentResult.task === 'prose' ? <ScriptPreview game={isGame} text={currentResult.output} /> : <MarkdownLike text={currentResult.output || (generating ? '…' : '')} citations={currentResult.citations} />}</div>
+        {currentResult.task === 'chapter_outline'
+          ? <WriteCandidate key={currentResult.generationId || activeVariant} projectId={projectId} chapter={draft}
+              text={adoptable} destination="细纲" prepare={prepareDraft}
+              disabled={generating || currentResult.chapterId !== draft?.id || currentResult.executionStatus !== 'candidate'}
+              onSaved={async () => { await refreshAfterCommit(); setFocusMode(false); setOutlineExpanded(true); setOutlineEditing(false) }} />
+          : <div className="button-row"><Button onClick={appendResult} disabled={generating || currentResult.chapterId !== draft?.id || currentResult.executionStatus !== 'candidate' || !currentResult.output.trim() || currentResult.chapterId !== draft?.id || Boolean(currentResult?.generationId && adoptedIdsRef.current.has(currentResult.generationId))} title={currentResult.chapterId !== draft?.id ? '该结果属于其他章节，切换回去再采纳' : Boolean(currentResult?.generationId && adoptedIdsRef.current.has(currentResult.generationId)) ? '该版本已追加' : ''}>{currentResult?.generationId && adoptedIdsRef.current.has(currentResult.generationId) ? '已追加' : `写入「${draft?.title}」`}</Button>
+            <Button variant="secondary" disabled={generating || !draft || currentResult.chapterId !== draft?.id || currentResult.executionStatus !== 'candidate' || !adoptable || adoptedIdsRef.current.has(currentResult.generationId || '')}
+              onClick={async () => {
+                const source = await prepareDraft()
+                if (!source || source.id !== currentResult.chapterId) throw new Error('目标章节已变化。')
+                await newChapter.write(source, adoptable)
+                sendFeedback(currentResult.generationId, 'appended')
+              }}>{newChapter.label}</Button><CopyCandidate text={currentResult.output} />{currentResult.selectionSnapshot && <Button variant="secondary" onClick={replaceSelection} disabled={generating || currentResult.chapterId !== draft?.id || currentResult.executionStatus !== 'candidate' || !currentResult.output.trim()} title="把生成结果替换到正文中选中的段落位置">替换选中段落</Button>}{undoAdoptRef.current && <Button variant="ghost" onClick={undoAdoption}>撤销采纳</Button>}</div>}
+
+      </> : <div className="agent-placeholder"><Sparkles size={22} /><p>生成结果会出现在这里。可生成多个版本并排对比，再挑选追加。所有新增事实仍需在审查台确认。</p></div>}</div></>}
+    </aside>
+    </div>
+    </div>
     {readerOpen && <Modal title="阅读与排版设置" onClose={() => setReaderOpen(false)} footer={<Button variant="ghost" onClick={() => setReaderOpen(false)}>完成</Button>}>
       <div className="form-grid">
         <Field label={`正文字号：${reader.fontSize}px`}><input type="range" min={13} max={24} value={reader.fontSize} onChange={(event) => setReader({ ...reader, fontSize: Number(event.target.value) })} /></Field>
@@ -588,26 +910,4 @@ export function WritingStudio() {
     {volumeOpen && <Modal title="新建分卷" onClose={() => setVolumeOpen(false)} footer={<><Button variant="ghost" onClick={() => setVolumeOpen(false)}>取消</Button><Button onClick={addVolume} disabled={!volumeForm.title.trim()}>创建分卷</Button></>}><div className="form-grid"><Field label="卷名"><Input autoFocus value={volumeForm.title} onChange={(event) => setVolumeForm({ ...volumeForm, title: event.target.value })} placeholder="例如：第一卷 雾港来信" /></Field><Field label="卷摘要"><Textarea rows={5} value={volumeForm.summary} onChange={(event) => setVolumeForm({ ...volumeForm, summary: event.target.value })} placeholder="记录本卷核心目标、状态变化与卷末落点" /></Field></div></Modal>}
     {editingVolume && <Modal title="编辑分卷" onClose={() => setEditingVolume(null)} footer={<>{volumes.length > 1 && <Button variant="danger" onClick={deleteVolume}><Trash2 size={14} /> 删除分卷</Button>}<Button variant="ghost" onClick={() => setEditingVolume(null)}>取消</Button><Button onClick={saveVolume} disabled={!editingVolume.title.trim()}>保存</Button></>}><div className="form-grid"><Field label="卷名"><Input value={editingVolume.title} onChange={(event) => setEditingVolume({ ...editingVolume, title: event.target.value })} /></Field><Field label="卷摘要"><Textarea rows={6} value={editingVolume.summary} onChange={(event) => setEditingVolume({ ...editingVolume, summary: event.target.value })} placeholder="卷摘要会优先进入本卷章节的生成上下文" /></Field></div></Modal>}
   </div>
-}
-
-
-function DiffView({ left, right }: { left: string; right: string }) {
-  // 段落级对比（LCS 对齐，零依赖）：del=仅当前版本（恢复后失去），add=仅历史版本
-  const split = (text: string) => text.split(/\n+/).map((p) => p.trim()).filter(Boolean)
-  const a = split(left); const b = split(right)
-  const n = a.length; const m = b.length
-  const dp: number[][] = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0))
-  for (let i = n - 1; i >= 0; i -= 1) for (let j = m - 1; j >= 0; j -= 1) {
-    dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1])
-  }
-  const ops: Array<{ type: 'same' | 'add' | 'del'; text: string }> = []
-  let i = 0; let j = 0
-  while (i < n && j < m) {
-    if (a[i] === b[j]) { ops.push({ type: 'same', text: a[i] }); i += 1; j += 1 }
-    else if (dp[i + 1][j] >= dp[i][j + 1]) { ops.push({ type: 'del', text: a[i] }); i += 1 }
-    else { ops.push({ type: 'add', text: b[j] }); j += 1 }
-  }
-  while (i < n) { ops.push({ type: 'del', text: a[i] }); i += 1 }
-  while (j < m) { ops.push({ type: 'add', text: b[j] }); j += 1 }
-  return <div className="history-diff"><p className="diff-hint">− 仅当前版本（恢复后失去） · + 仅该历史版本</p>{ops.map((op, index) => <p key={index} className={`diff-${op.type}`}>{op.type === 'del' ? '− ' : op.type === 'add' ? '+ ' : ''}{op.text}</p>)}</div>
 }

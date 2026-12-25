@@ -1,15 +1,16 @@
+import { maxParts, maxUnits, storedFormats } from '../../shared/formats.ts'
 import fs from 'node:fs'
 import { Router } from 'express'
 import { z } from 'zod'
 import { db, sql } from '../db.ts'
 import { searchMemory } from '../memory.ts'
-import { generate, generateStream, getModelStatus, normalizeBaseUrl, probeModel, setRuntimeConfig } from '../ai.ts'
+import { getGenerationCredentials, getModelStatus, normalizeBaseUrl, probeModel, setRuntimeConfig } from '../ai.ts'
 import { runReview, selfAuditReviews } from '../review.ts'
 import { buildDocx, buildEpub, buildMarkdown, buildTxt, manuscriptContentTypes, manuscriptExtension, type ManuscriptFormat } from '../exporter.ts'
 import { buildProjectExport, assembleManuscriptVolumes } from '../project-export.ts'
 import { backupPath, listBackups } from '../backup.ts'
 import { setEmbeddingAuto, kickBackfill, getEmbeddingSweepState, embeddingStatus, setEmbeddingModel } from '../embeddings.ts'
-import { asyncRoute, decodeRow, ensureDefaultVolume, requireProject } from './helpers.ts'
+import { asyncRoute, disconnectSignal, decodeRow, ensureDefaultVolume, requireProject } from './helpers.ts'
 
 export const projectsRouter = Router()
 
@@ -26,9 +27,17 @@ projectsRouter.get('/api/projects', (_req, res) => {
 })
 
 projectsRouter.post('/api/projects', (req, res) => {
-  const body = z.object({ name: z.string().min(1), genre: z.string().default(''), premise: z.string().default(''), wordGoal: z.number().int().positive().default(100000) }).parse(req.body)
+  const body = z.object({
+    formatType: z.enum(storedFormats).optional(), format_type: z.enum(storedFormats).optional(),
+    name: z.string().min(1), genre: z.string().default(''), premise: z.string().default(''),
+    wordGoal: z.number().int().positive().default(100000),
+    plannedParts: z.number().int().positive().max(maxParts).optional(),
+    unitsPerPart: z.number().int().positive().max(maxUnits).optional(),
+  }).refine(b => Boolean(b.plannedParts) === Boolean(b.unitsPerPart)).parse(req.body)
+  if (body.formatType && body.format_type && body.formatType !== body.format_type)
+    return res.status(400).json({ error: '项目体裁字段不一致。' })
   const projectId = sql.id(); const stamp = sql.now()
-  sql.run('INSERT INTO projects (id, name, genre, premise, status, word_goal, imported, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', projectId, body.name, body.genre, body.premise, 'active', body.wordGoal, 0, stamp, stamp)
+  sql.run('INSERT INTO projects (id, name, genre, premise, status, word_goal, imported, created_at, updated_at, format_type, planned_parts, units_per_part) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', projectId, body.name, body.genre, body.premise, 'active', body.wordGoal, 0, stamp, stamp, body.formatType ?? body.format_type ?? 'novel', body.plannedParts ?? null, body.unitsPerPart ?? null)
   ensureDefaultVolume(projectId)
   res.status(201).json(requireProject(projectId))
 })
@@ -79,7 +88,7 @@ projectsRouter.post('/api/projects/restore', asyncRoute(async (req, res) => {
   const remap = (rows: unknown): Array<Record<string, unknown>> => Array.isArray(rows) ? rows as Array<Record<string, unknown>> : []
 
   // 1) 逐表重建 ID；引用列在插入时查映射替换
-  const idMaps: Record<string, Map<string, string>> = { chapters: new Map(), volumes: new Map(), entities: new Map(), events: new Map(), plotlines: new Map(), story_outlines: new Map(), foreshadowing: new Map(), story_facts: new Map(), memory_chunks: new Map(), relations: new Map(), chapter_history: new Map(), chapter_outlines: new Map(), reviews: new Map(), generations: new Map(), imports: new Map(), analysis_runs: new Map() }
+  const idMaps: Record<string, Map<string, string>> = { chapters: new Map(), volumes: new Map(), entities: new Map(), events: new Map(), plotlines: new Map(), story_outlines: new Map(), foreshadowing: new Map(), story_facts: new Map(), memory_chunks: new Map(), relations: new Map(), chapter_history: new Map(), chapter_outlines: new Map(), reviews: new Map(), generations: new Map(), imports: new Map(), analysis_runs: new Map(), story_beats: new Map(), reader_snapshots: new Map() }
   const regen = (table: string, oldId: unknown): string => {
     const key = String(oldId || '')
     const map = idMaps[table]
@@ -98,17 +107,31 @@ projectsRouter.post('/api/projects/restore', asyncRoute(async (req, res) => {
       if (jsonColumns.has(key) && (typeof final === 'object' && final !== null)) final = JSON.stringify(final)
       out[key] = final
     }
-    if (!out.id || !('id' in out)) {
-      // 无 id 列的表（chapter_marks/chapter_volume_bindings）以引用列定位，跳过 regen
+    if (table === 'memory_chunks' && row.source_id) {
+      if (row.source_type === 'chapter') out.source_id = regen('chapters', row.source_id)
+      if (row.source_type === 'entity') out.source_id = regen('entities', row.source_id)
+    }
+    if (table === 'reviews' && out.evidence) {
+      const evidence: string[] = JSON.parse(String(out.evidence))
+      const ids = evidence.map(id => Object.values(idMaps).find(map => map.has(id))?.get(id) ?? id)
+      out.evidence = JSON.stringify(ids)
+      if (typeof out.fingerprint === 'string' && out.fingerprint.includes('|')) {
+        const prefix = out.fingerprint.slice(0, out.fingerprint.lastIndexOf('|') + 1)
+        out.fingerprint = prefix + [...ids].sort().join(',').slice(0, 120)
+      }
     }
     return out
   }
   const insertRows = (table: string, rows: Array<Record<string, unknown>>, refs: Record<string, string> = {}, withId = true) => {
+    if (!rows.length) return
+    const columns = new Set(sql.all<{ name: string }>(`PRAGMA table_info(${table})`).map(column => column.name))
     for (const row of rows) {
       const prepared = prepare(table, row, refs)
       if (withId && prepared.id) prepared.id = regen(table, prepared.id)
       const keys = Object.keys(prepared)
-      if (!keys.length) continue
+      if (!keys.length || keys.some(key => !columns.has(key))) {
+        throw Object.assign(new Error(`备份中的 ${table} 字段与当前版本不兼容。`), { status: 400 })
+      }
       try {
         sql.run(`INSERT INTO ${table} (${keys.join(',')}) VALUES (${keys.map(() => '?').join(',')})`, ...keys.map((key) => prepared[key]))
       } catch (error) {
@@ -121,16 +144,21 @@ projectsRouter.post('/api/projects/restore', asyncRoute(async (req, res) => {
     sql.run('INSERT INTO projects (id, name, genre, premise, status, word_goal, imported, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
       newId, restoredName, String(source.genre || ''), String(source.premise || ''), String(source.status || 'active'), Number(source.word_goal) || 100000, source.imported ? 1 : 0, String(source.created_at || stamp), stamp)
 
+    sql.run('UPDATE projects SET format_type=?, import_revision=?, planned_parts=?, units_per_part=? WHERE id=?',
+      String(source.format_type || 'novel'), Number(source.import_revision) || 0, Number(source.planned_parts) || null, Number(source.units_per_part) || null, newId)
     insertRows('volumes', remap(payload.volumes))
     insertRows('chapters', remap(payload.chapters))
     insertRows('chapter_marks', remap(payload.chapterMarks), { chapter_id: 'chapters' }, false)
     insertRows('chapter_volume_bindings', remap(payload.chapterVolumeBindings), { chapter_id: 'chapters', volume_id: 'volumes' }, false)
-    insertRows('entities', remap(payload.entities))
+    insertRows('entities', remap(payload.entities), { source_chapter_id: 'chapters' })
     insertRows('plotlines', remap(payload.plotlines))
-    insertRows('story_outlines', remap(payload.outlines))
-    insertRows('events', remap(payload.events), { chapter_id: 'chapters' })
+    insertRows('story_outlines', remap(payload.outlines).sort((a, b) => Number(a.version) - Number(b.version)), { parent_id: 'story_outlines' })
+    insertRows('events', remap(payload.events), { chapter_id: 'chapters', plotline_id: 'plotlines' })
     insertRows('relations', remap(payload.relations), { from_entity_id: 'entities', to_entity_id: 'entities' })
     insertRows('foreshadowing', remap(payload.foreshadowing), { setup_chapter_id: 'chapters', payoff_chapter_id: 'chapters' })
+    insertRows('foreshadowing_meta', remap(payload.foreshadowingMeta), { foreshadowing_id: 'foreshadowing' }, false)
+    insertRows('story_beats', remap(payload.beats), { chapter_id: 'chapters', plotline_id: 'plotlines', volume_id: 'volumes', pov_entity_id: 'entities' })
+    insertRows('reader_snapshots', remap(payload.readerSnapshots), { chapter_id: 'chapters', beat_id: 'story_beats' })
     insertRows('story_facts', remap(payload.facts), { source_chapter_id: 'chapters' })
     insertRows('chapter_outlines', remap(payload.chapterOutlines), { chapter_id: 'chapters', source_outline_id: 'story_outlines' }, false)
     insertRows('memory_chunks', remap(payload.memoryChunks), { chapter_id: 'chapters' })
@@ -158,7 +186,12 @@ projectsRouter.get('/api/model', (_req, res) => res.json({ ...getModelStatus(), 
 projectsRouter.post('/api/model', (req, res) => {
   const body = z.object({ baseUrl: z.string().url().optional(), apiKey: z.string().optional(), model: z.string().min(1).optional(), embeddingModel: z.string().optional(), clearKey: z.boolean().optional() }).parse(req.body)
   const next: { baseUrl?: string; apiKey?: string; model?: string } = {}
-  if (body.baseUrl !== undefined) next.baseUrl = body.baseUrl
+  if (body.baseUrl !== undefined) {
+    const current = getGenerationCredentials()
+    if (current.apiKey && !body.clearKey && !body.apiKey?.trim() && normalizeBaseUrl(body.baseUrl) !== current.baseUrl)
+      return res.status(400).json({ error: '更换网关地址时请重新填写 API Key，以免将当前密钥发送到其他服务。' })
+    next.baseUrl = body.baseUrl
+  }
   if (body.model !== undefined) next.model = body.model
   if (body.clearKey) next.apiKey = ''
   else if (body.apiKey?.trim()) next.apiKey = body.apiKey
@@ -182,7 +215,9 @@ projectsRouter.post('/api/embeddings/backfill-now', asyncRoute(async (_req, res)
 projectsRouter.post('/api/model/catalog', asyncRoute(async (req, res) => {
   const body = z.object({ baseUrl: z.string().trim().min(1), apiKey: z.string().trim().optional() }).parse(req.body)
   const url = `${normalizeBaseUrl(body.baseUrl).replace(/\/$/, '')}/models`
-  const upstream = await fetch(url, { headers: body.apiKey ? { Authorization: `Bearer ${body.apiKey}` } : {}, signal: AbortSignal.timeout(8000) })
+  const current = getGenerationCredentials()
+  const key = body.apiKey || (normalizeBaseUrl(body.baseUrl) === current.baseUrl ? current.apiKey : '')
+  const upstream = await fetch(url, { headers: key ? { Authorization: `Bearer ${key}` } : {}, signal: AbortSignal.timeout(8000), redirect: 'error' })
   if (!upstream.ok) throw Object.assign(new Error(`模型列表请求失败（HTTP ${upstream.status}）`), { status: 502 })
   const data = await upstream.json() as { data?: Array<{ id?: string }> }
   const models = (data.data ?? []).map((item) => String(item.id || '')).filter(Boolean).sort()
@@ -198,11 +233,11 @@ projectsRouter.post('/api/projects/:projectId/reviews/run', (req, res) => { requ
 projectsRouter.post('/api/projects/:projectId/reviews/self-audit', asyncRoute(async (req, res) => {
   const projectId = String(req.params.projectId)
   requireProject(projectId)
-  res.json(await selfAuditReviews(projectId))
+  res.json(await selfAuditReviews(projectId, disconnectSignal(res)))
 }))
 // 按建议批量处理：auto_resolve → resolved，suggest_ignore → ignored；needs_human 保持 open
 projectsRouter.post('/api/projects/:projectId/reviews/apply-suggestions', asyncRoute(async (req, res) => {
-  const rows = sql.all<{ id: string; ai_suggestion: string }>("SELECT id, ai_suggestion FROM reviews WHERE project_id = ? AND status = 'open' AND ai_suggestion != ''", req.params.projectId)
+  const rows = sql.all<{ id: string; ai_suggestion: string }>("SELECT id, ai_suggestion FROM reviews WHERE project_id = ? AND status = 'open' AND ai_suggestion != '' AND category NOT LIKE 'fact-%'", req.params.projectId)
   let applied = 0
   for (const row of rows) {
     try {
@@ -213,9 +248,29 @@ projectsRouter.post('/api/projects/:projectId/reviews/apply-suggestions', asyncR
   }
   res.json({ applied })
 }))
+projectsRouter.post('/api/reviews/:reviewId/adjudicate', (req, res) => {
+  const { chosenId, outcome } = z.object({ chosenId: z.string(), outcome: z.enum(['adopt', 'discard']) }).parse(req.body)
+  const issue = sql.get<{ project_id: string; evidence: string }>(
+    "SELECT project_id, evidence FROM reviews WHERE id=? AND category='fact-conflict' AND status='open'", req.params.reviewId)
+  if (!issue) return res.status(409).json({ error: '审查项已变化，请重新运行审查。' })
+  const ids = JSON.parse(issue.evidence) as string[]
+  if (ids.length !== 2 || !ids.includes(chosenId) || !ids.every(id => sql.get(
+    "SELECT id FROM story_facts WHERE project_id=? AND id=? AND canon_status!='deprecated'", issue.project_id, id)))
+    return res.status(409).json({ error: '冲突事实已变化，请重新运行审查。' })
+  db.transaction(() => {
+    for (const id of ids) {
+      if (outcome === 'discard' && id !== chosenId) continue
+      sql.run('UPDATE story_facts SET canon_status=?, updated_at=? WHERE id=?',
+        outcome === 'adopt' && id === chosenId ? 'canon' : 'deprecated', sql.now(), id)
+    }
+    sql.run("UPDATE reviews SET status='resolved' WHERE id=?", req.params.reviewId)
+  })()
+  res.json({ ok: true })
+})
 projectsRouter.patch('/api/reviews/:reviewId', (req, res) => {
   const status = z.object({ status: z.enum(['open', 'resolved', 'ignored']) }).parse(req.body).status
-  sql.run('UPDATE reviews SET status=? WHERE id=?', status, req.params.reviewId)
+  if (!sql.run('UPDATE reviews SET status=? WHERE id=?', status, req.params.reviewId).changes)
+    return res.status(404).json({ error: '审查项已不存在，请刷新。' })
   res.json(decodeRow(sql.get<Record<string, unknown>>('SELECT * FROM reviews WHERE id = ?', req.params.reviewId)!))
 })
 

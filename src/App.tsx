@@ -1,9 +1,11 @@
+import { ActivityProvider, ActivityViews } from './activity-context'
 import { lazy, Suspense } from 'react'
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
 import { Loader2 } from 'lucide-react'
 import { ProjectProvider } from './project-context'
 import { AppShell } from './components/AppShell'
 
+const CreateHome = lazy(() => import('./pages/CreateHome'))
 const Dashboard = lazy(() => import('./pages/Dashboard').then((m) => ({ default: m.Dashboard })))
 const WritingStudio = lazy(() => import('./pages/WritingStudio').then((m) => ({ default: m.WritingStudio })))
 const PlotBoard = lazy(() => import('./pages/PlotBoard').then((m) => ({ default: m.PlotBoard })))
@@ -19,9 +21,25 @@ function RouteLoading() {
 }
 
 export default function App() {
-  return <BrowserRouter><ProjectProvider><Routes><Route element={<AppShell />}>
-    <Route index element={<Suspense fallback={<RouteLoading />}><Dashboard /></Suspense>} /><Route path="write" element={<Suspense fallback={<RouteLoading />}><WritingStudio /></Suspense>} /><Route path="plot" element={<Suspense fallback={<RouteLoading />}><PlotBoard /></Suspense>} />
-    <Route path="bible" element={<Suspense fallback={<RouteLoading />}><WorldBible /></Suspense>} /><Route path="graph" element={<Suspense fallback={<RouteLoading />}><StoryGraph /></Suspense>} /><Route path="memory" element={<Suspense fallback={<RouteLoading />}><MemoryLab /></Suspense>} />
-    <Route path="analysis" element={<Suspense fallback={<RouteLoading />}><AnalysisCenter /></Suspense>} /><Route path="review" element={<Suspense fallback={<RouteLoading />}><ReviewCenter /></Suspense>} /><Route path="settings" element={<Suspense fallback={<RouteLoading />}><SettingsPage /></Suspense>} />
-  </Route></Routes></ProjectProvider></BrowserRouter>
+  return <BrowserRouter useTransitions={false}>
+    <ProjectProvider>
+      <ActivityProvider>
+        <AppShell><ActivityViews render={location =>
+          <Routes location={location}>
+            <Route index element={<Suspense fallback={<RouteLoading />}><CreateHome /></Suspense>} />
+            <Route path="overview" element={<Suspense fallback={<RouteLoading />}><Dashboard /></Suspense>} />
+            <Route path="storyline" element={<Suspense fallback={<RouteLoading />}><PlotBoard /></Suspense>} />
+            <Route path="write" element={<Suspense fallback={<RouteLoading />}><WritingStudio /></Suspense>} />
+            <Route path="plot" element={<Navigate to="/storyline" replace />} />
+            <Route path="bible" element={<Suspense fallback={<RouteLoading />}><WorldBible /></Suspense>} />
+            <Route path="graph" element={<Suspense fallback={<RouteLoading />}><StoryGraph /></Suspense>} />
+            <Route path="memory" element={<Suspense fallback={<RouteLoading />}><MemoryLab /></Suspense>} />
+            <Route path="analysis" element={<Suspense fallback={<RouteLoading />}><AnalysisCenter /></Suspense>} />
+            <Route path="review" element={<Suspense fallback={<RouteLoading />}><ReviewCenter /></Suspense>} />
+            <Route path="settings" element={<Suspense fallback={<RouteLoading />}><SettingsPage /></Suspense>} />
+          </Routes>
+        } /></AppShell>
+      </ActivityProvider>
+    </ProjectProvider>
+  </BrowserRouter>
 }
