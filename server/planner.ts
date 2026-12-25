@@ -1,3 +1,4 @@
+import type { PlanningPolicy } from '../shared/planning.ts'
 import { chapterSubject } from '../shared/formats.ts'
 import { excerpt } from './excerpt.ts'
 import { z } from 'zod'
@@ -145,8 +146,8 @@ export function matchPlanBeats(plan: OutlineDecomposition, beats: PlanBeat[]) {
   return matches
 }
 
-export async function decomposeOutline(input: { projectName: string; premise: string; outline: string; format?: string; beats?: PlanBeat[]; lines?: string[]; signal?: AbortSignal }) {
-  const context = { name: input.projectName, premise: input.premise, outline: input.outline,
+export async function decomposeOutline(input: { planningPolicy?: PlanningPolicy; projectName: string; premise: string; outline: string; format?: string; beats?: PlanBeat[]; lines?: string[]; signal?: AbortSignal }) {
+  const context = { planningPolicy: input.planningPolicy, name: input.projectName, premise: input.premise, outline: input.outline,
     format: input.format ?? 'novel', lines: input.lines ?? [], signal: input.signal }
   const book = await splitBook(context)
   context.lines = [...new Set([...context.lines, ...book.plotlines.map(p => p.name)])]
@@ -182,10 +183,10 @@ const bookPlan = z.object({
     .refine(rows => new Set(rows.map(row => row.title)).size === rows.length),
   plotlines: plotlineSchema.shape.plotlines.default([]),
 })
-type BookContext = { format: string; name: string; premise: string; outline: string; lines: string[]; signal?: AbortSignal }
+type BookContext = { planningPolicy?: PlanningPolicy; format: string; name: string; premise: string; outline: string; lines: string[]; signal?: AbortSignal }
 function bookContext(input: BookContext, includeOutline = true) {
   return JSON.stringify({
-    format: input.format, name: excerpt(input.name, 160), premise: excerpt(input.premise, 2500),
+    planningPolicy: input.planningPolicy, format: input.format, name: excerpt(input.name, 160), premise: excerpt(input.premise, 2500),
     outline: includeOutline ? excerpt(input.outline, 24000) : undefined, plotlines: input.lines.slice(0, 40).map(line => line.slice(0, 100)),
   })
 }
@@ -270,9 +271,18 @@ function alignVolumes(sections: Section[], volumes: BookVolume[]) {
 export async function splitBook(input: BookContext) {
   const sections = outlineSections(input.outline)
   const headings = sections.map(section => section.heading)
-  const schema = bookPlan.transform(plan => ({ ...plan, volumes: alignVolumes(sections, plan.volumes) }))
+  const policy = input.planningPolicy
+  // A new volume count can intentionally regroup an older outline.
+  const regroup = policy && sections.length > 0 && sections.length !== policy.plannedVolumes
+  const schema = bookPlan.transform(plan => {
+    const volumes = alignVolumes(regroup ? [] : sections, plan.volumes)
+    if (!policy) return { ...plan, volumes }
+    if (volumes.length !== policy.plannedVolumes)
+      throw new Error(`规划要求 ${policy.plannedVolumes} 卷，实际返回 ${volumes.length} 卷。请核对大纲卷标或调整规划规则。`)
+    return { ...plan, volumes: volumes.map(v => ({ ...v, source: regroup ? '' : v.source, chapterCount: policy.plannedChaptersPerVolume })) }
+  })
   return parseStructured(schema, `${bookContext(input)}
-把大纲拆成完整目录。将全书总大纲拆分为分卷细纲。只输出分卷和剧情线，禁止生成章节列表、场景或逐章细纲。按原文顺序覆盖全部卷直到结局，保留原卷标和标题，忽略倒计时等备注。原文卷标：${headings.join('、') || '未标明'}。小说按卷、剧本按幕、游戏按主线章。每卷用一两句话概括目标、冲突和卷末落点。仅原文明示章数时附整数 chapterCount。
+把大纲拆成完整目录。将全书总大纲拆分为分卷细纲。只输出分卷和剧情线，禁止生成章节列表、场景或逐章细纲。按原文顺序覆盖全部卷直到结局，${regroup ? '按新卷数重新分配旧大纲的全部情节，卷标可变更' : '保留原卷标和标题'}，忽略倒计时等备注。原文卷标：${headings.join('、') || '未标明'}。小说按卷、剧本按幕、游戏按主线章。每卷用一两句话概括目标、冲突和卷末落点。${policy ? `按规划规则严格拆为 ${policy.plannedVolumes} 卷，每卷 chapterCount 为 ${policy.plannedChaptersPerVolume}，每章 ${policy.targetWordsPerChapter} 字，覆盖目标 ${policy.wordGoal} 字。按指定密度和阶段安排伏笔，分配跨卷推进与回收，末卷才收束全书。旧大纲篇幅与规则冲突时以规划规则为准。` : '仅原文明示章数时附整数 chapterCount。'}
 复用已有剧情线，简述脉络，只列关键转折。只返回 JSON：
 {"volumes":[{"title":"卷名","summary":"本卷细纲"}],"plotlines":[{"name":"剧情线名","type":"main","summary":"脉络","events":[{"title":"事件","summary":"变化","phase":"卷名"}]}]}`, input.signal, 'volumes', row => ({
     plotlines: row.plotlines,
@@ -282,7 +292,7 @@ export async function splitBook(input: BookContext) {
       return { title: typeof title === 'string' ? cleanHeading(title) : title, summary: v.summary ?? v.outline ?? v.description,
         chapterCount: v.chapterCount ?? v.chapter_count, volumeIndex: v.volumeIndex }
     }) : [],
-  }), Math.min(16000, Math.max(4096, headings.length * 256)))
+  }), Math.min(16000, Math.max(4096, (policy?.plannedVolumes ?? headings.length) * 256)))
 }
 
 type VolumeInput = { title: string; summary: string; chapterCount?: number; source?: string }
@@ -312,32 +322,37 @@ export async function splitVolumePlans(input: BookContext, targets: VolumeTarget
 }
 
 export async function splitVolume(input: BookContext, volume: VolumeInput, chapters: ExistingChapter[], beats: PlanBeat[]) {
+  const plannedCount = volume.chapterCount ?? input.planningPolicy?.plannedChaptersPerVolume
   if (volume.source === undefined) {
-    const section = outlineSections(input.outline).find(s => sameVolume(s.heading, volume.title))
+    const sections = outlineSections(input.outline)
+    const section = input.planningPolicy && sections.length !== input.planningPolicy.plannedVolumes ? undefined : sections.find(s => sameVolume(s.heading, volume.title))
     if (section) volume = { ...volume, source: section.body, chapterCount: volume.chapterCount ?? (section.count || undefined) }
   }
-  const count = volume.chapterCount
-  try {
-    return await chapterBatch(input, volume, chapters, beats, 0, count)
-  } catch (error) {
-    // Only fall back to smaller ranges if a long volume exhausted the model's output limit.
-    if (!count || count <= 20 || (error as { code?: string }).code !== 'MODEL_OUTPUT_TRUNCATED') throw error
-  }
+  const count = plannedCount ?? volume.chapterCount
+  if (!count) return chapterBatch(input, volume, chapters, beats, 0)
+  volume = { ...volume, chapterCount: count }
   const all: z.infer<typeof plannedChapters> = []
-  for (let offset = 0; offset < count; offset += 20) {
-    const size = Math.min(20, count - offset)
-    const part = await chapterBatch(input, volume, chapters.slice(offset, offset + size), beats.slice(offset, offset + size),
-      offset, size, all.map(c => c.title))
-    all.push(...part.chapters)
+  let limit = 15
+  while (all.length < count) {
+    const offset = all.length
+    const size = Math.min(limit, count - offset)
+    try {
+      const part = await chapterBatch(input, volume, chapters.slice(offset, offset + size), beats.slice(offset, offset + size),
+        offset, size, all.map(c => c.title), all.at(-1)?.exitState)
+      all.push(...part.chapters)
+    } catch (error) {
+      if (size === 1 || (error as { code?: string }).code !== 'MODEL_OUTPUT_TRUNCATED') throw error
+      limit = Math.ceil(size / 2)
+    }
   }
   return { chapters: all }
 }
 
 function chapterBatch(input: BookContext, volume: VolumeInput, chapters: ExistingChapter[], beats: PlanBeat[],
-  offset: number, size?: number, previous?: string[]) {
+  offset: number, size?: number, previous?: string[], previousExit?: string) {
   const scope = {
     source: volume.source && excerpt(volume.source, 16000),
-    previous, total: volume.chapterCount,
+    previous: previous?.map(title => title.slice(0, 100)), previousExit: previousExit && excerpt(previousExit, 600), total: volume.chapterCount,
     title: volume.title.slice(0, 160), summary: excerpt(volume.summary, 12000),
     chapters: chapters.slice(0, 80).map(c => ({ chapterId: c.id, title: c.title.slice(0, 100) })),
     beats: beats.slice(0, 80).map(b => ({ beatId: b.id, chapterId: b.chapter_id, title: b.title.slice(0, 100) })),
@@ -348,8 +363,8 @@ function chapterBatch(input: BookContext, volume: VolumeInput, chapters: Existin
     : '按顺序列出本卷全部章节。'
   return parseStructured(schema, `${bookContext(input, false)}
 仅拆分指定卷的逐章细纲：${JSON.stringify(scope)}
-以本卷细纲为准，${range}剧本按场、游戏按任务。已有章节和节拍保留原名并分别带上原 chapterId、beatId，各用一次；新章省略 ID，标题不带编号。每章绑定剧情线，给出具体场景和信息边界，秘密只能放在保密字段。精简字段，返回完整 JSON：
-{"chapters":[{"title":"章名","summary":"状态变化","pov":"视角","targetWords":3000,"purpose":"职责","entryState":"进入状态","scenes":[{"title":"场景","objective":"目标","obstacle":"阻力","information":"可见信息","turn":"转折"}],"exitState":"退出状态","continuity":[],"plotlineNames":["剧情线名"],"canWrite":[],"secretConstraints":[],"targetReaderEffect":{"shouldNotice":[],"mustNotKnow":[]}}]}`, input.signal, 'chapters', row => {
+以本卷细纲为准，${range}剧本按场、游戏按任务。按 planningPolicy 的密度和阶段安排伏笔。承接前批退出状态，按本批在全卷中的位置推进，不能提前收束。已有章节和节拍保留原名并分别带上原 chapterId、beatId，各用一次；新章省略 ID，标题不带编号。每章绑定剧情线，给出具体场景和信息边界，秘密只能放在保密字段。精简字段，返回完整 JSON：
+{"chapters":[{"title":"章名","summary":"状态变化","pov":"视角","targetWords":${input.planningPolicy?.targetWordsPerChapter ?? 3000},"purpose":"职责","entryState":"进入状态","scenes":[{"title":"场景","objective":"目标","obstacle":"阻力","information":"可见信息","turn":"转折"}],"exitState":"退出状态","continuity":[],"plotlineNames":["剧情线名"],"canWrite":[],"secretConstraints":[],"targetReaderEffect":{"shouldNotice":[],"mustNotKnow":[]}}]}`, input.signal, 'chapters', row => {
     let group = row
     if (Array.isArray(row.volumes)) {
       if (row.volumes.length !== 1 || Array.isArray(row.chapters)) throw new Error('请只返回指定卷的章节')
@@ -361,6 +376,9 @@ function chapterBatch(input: BookContext, volume: VolumeInput, chapters: Existin
     if (chapters.some(c => c.volumeTitle && !sameVolume(String(c.volumeTitle), volume.title)) ||
         new Set(chapters.map(c => c.volumeIndex).filter(i => i != null)).size > 1)
       throw new Error('请只返回指定卷的章节')
-    return { chapters: chapters.map(normalizeChapter) }
+    return { chapters: chapters.map(row => {
+      const chapter = normalizeChapter(row)
+      return input.planningPolicy ? { ...chapter, targetWords: input.planningPolicy.targetWordsPerChapter } : chapter
+    }) }
   })
 }

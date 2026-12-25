@@ -28,11 +28,13 @@ export function BookPipeline({ outlines, volumes, chapters, disabled, setRunning
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
   const queue = proseQueue(snapshot ?? [], scope)
-  const total = chapters.length
+  const policy = project?.planningPolicy
+  const planned = policy ? policy.plannedVolumes * policy.plannedChaptersPerVolume : 0
+  const total = Math.max(planned, chapters.length)
   const current = outlines.find(o => o.status === 'current' && o.content.trim())
   const stages = [
     { label: '全书大纲', count: Number(!!current), total: 1, detail: current ? `当前版本 v${current.version}` : '待建立' },
-    { label: '分卷细纲', count: volumes.filter(v => v.summary?.trim()).length, total: volumes.length, unit: '卷' },
+    { label: '分卷细纲', count: volumes.filter(v => v.summary?.trim()).length, total: Math.max(volumes.length, policy?.plannedVolumes ?? 0), unit: '卷' },
     { label: '逐章细纲', count: chapters.filter(c => c.detailed_outline?.trim()).length, total, unit: '章' },
     { label: '正文成稿', count: chapters.filter(c => c.word_count > 0).length, total, unit: '章' },
   ]
@@ -86,7 +88,7 @@ export function BookPipeline({ outlines, volumes, chapters, disabled, setRunning
         </li>
       })}</ol>
       {progress ? <Button variant="secondary" onClick={activity.pause}><Pause size={15} />暂停（保留已完成章节）</Button>
-        : <Button onClick={confirm} disabled={disabled}>✨ 一键生成全书正文</Button>}
+        : <Button onClick={confirm} disabled={disabled}>一键生成全书正文</Button>}
     </div>
     {progress && <LoadingState label={progress} />}
     {!open && (notice || error) && <div className={error ? 'form-error' : 'creation-notice'} role={error ? 'alert' : 'status'}>
@@ -97,8 +99,9 @@ export function BookPipeline({ outlines, volumes, chapters, disabled, setRunning
         <Button disabled={!queue.length} onClick={start}>确认生成 {queue.length} 章</Button>}
     </>}>
       <div className="book-confirm">
-        <div className="token-warning"><AlertTriangle size={19} /><p>一键生成全书正文将按章节依次调用大模型，可能会消耗较多 Token 并需要较长时间（视章节数约数分钟至十余分钟）。建议先确认逐章细纲无误后再启动。</p></div>
+        <div className="token-warning"><AlertTriangle size={19} /><p>一键生成全书正文将按章节依次调用大模型，可能会消耗较多 Token 并需要较长时间。建议先确认逐章细纲无误后再启动。</p></div>
         {error ? <p className="form-error" role="alert">{error}</p> : !snapshot ? <LoadingState label="正在核对章节数" /> : <>
+          {snapshot.length < planned && <p className="budget-warning">当前目录只有 {snapshot.length} 章，距离规划的 {planned} 章还差 {planned - snapshot.length} 章。本次仅写已有章节。要覆盖目标篇幅，请先拆分全书至逐章细纲。</p>}
           <fieldset><legend>生成范围</legend>
             <label><input type="radio" name="scope" checked={scope === 'empty'} onChange={() => setScope('empty')} />仅生成空白章节（推荐，不覆盖已有正文）</label>
             <label><input type="radio" name="scope" checked={scope === 'all'} onChange={() => setScope('all')} />重新生成全部章节</label>

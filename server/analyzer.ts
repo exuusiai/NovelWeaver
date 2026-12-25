@@ -171,9 +171,41 @@ export function mergeEntities(items: AnalysisEntity[], relations: AnalysisRelati
 }
 
 export interface AnalysisOptions {
+  concurrency?: number
   continueOnError?: boolean
   onProgress?: (progress: { completed: number; total: number; chapterIds: string[]; stage: string }) => void | Promise<void>
   shouldPause?: () => boolean
+}
+
+// Workers report completions immediately, but return rows in manuscript order.
+async function mapBatches<T>(groups: AnalysisChapter[][], options: AnalysisOptions,
+  stage: string, work: (group: AnalysisChapter[], index: number) => Promise<T>) {
+  const rows: T[] = []
+  let next = 0, completed = 0
+  let stopped = false
+  async function worker() {
+    while (!stopped && next < groups.length) {
+      const index = next++
+      const group = groups[index]
+      try {
+        await checkpoint(options)
+        rows[index] = await work(group, index)
+        await options.onProgress?.({ completed: ++completed, total: groups.length, chapterIds: group.map(c => c.id), stage })
+      } catch (error) {
+        stopped = true
+        throw error
+      }
+    }
+  }
+  const concurrency = Math.max(1, Math.min(2, options.concurrency || 1))
+  const workers = Array.from({ length: Math.min(groups.length, concurrency) }, worker)
+  const failed = (await Promise.allSettled(workers)).find(r => r.status === 'rejected')
+  if (failed) throw failed.reason
+  return rows
+}
+
+async function checkpoint(options: AnalysisOptions) {
+  while (options.shouldPause?.()) await new Promise(resolve => setTimeout(resolve, 300))
 }
 
 const rosterSchema = z.object({
@@ -197,17 +229,18 @@ export async function buildCharacterRoster(chapters: AnalysisChapter[], options:
   const scanned: z.infer<typeof rosterSchema>['characters'] = []
   const notes: string[] = []
   const chunks = batches(chapters, maxChars)
-  for (const [index, group] of chunks.entries()) {
-    while (options.shouldPause?.()) await new Promise((resolve) => setTimeout(resolve, 800))
+  const results = await mapBatches(chunks, options, 'roster', async (group, index) => {
     const manuscript = group.map((chapter) => `<<<${chapter.title}>>>\n${chapter.content}`).join('\n')
     const result = await structuredJson(rosterSchema, `通读以下文稿片段，列出其中**出场并有名字的角色**（主角、配角、被提及的历史人物都要）。
 对每个角色：name 用最常见的称呼写法（2-8 个汉字，或带·的译名）；aliases 收录该片段中的其他称呼（全名、简称、称号、昵称）；role 用不超过 15 字说明身份（如"男主角，卡佩家族次子"）；evidence 引一句能证明其出场的原文（不超过 30 字）。
 注意：只列角色（人），不列地点、组织、物品、概念；代词（我、他）与职业统称（国王、主教）不是名字，除非它在该片段被当作专名使用；宁多勿漏，后续会做全书频次核验。
 同时用一句 worldNotes（不超过 50 字）概括该片段的题材与叙事背景。
 返回：{"characters":[{"name":"","aliases":[],"role":"","evidence":""}],"worldNotes":""}\n${manuscript}`, `人物名册快扫 ${index + 1}/${chunks.length}`)
+    return result
+  })
+  for (const result of results) {
     scanned.push(...result.characters)
     if (result.worldNotes) notes.push(result.worldNotes)
-    await options.onProgress?.({ completed: index + 1, total: chunks.length, chapterIds: group.map((chapter) => chapter.id), stage: 'roster' })
   }
   // 合并同一个人的不同称呼：名称或别名互相包含即视为同一（隆达/隆达·卡佩）
   const merged: typeof scanned = []
@@ -276,10 +309,11 @@ export async function analyzeManuscript(chapters: AnalysisChapter[], options: An
   // 第一遍：全书人物名册（简单任务低漏检）+ 正文频次核验（防幻觉、定重要度）
   let verifiedRoster: Array<CharacterRoster['characters'][number] & { mentions: number }> = []
   try {
-    const { roster } = await buildCharacterRoster(chapters, { shouldPause: options.shouldPause })
+    const { roster } = await buildCharacterRoster(chapters, options)
     verifiedRoster = verifyRosterAgainstText(roster, chapters)
     await options.onProgress?.({ completed: 0, total: 1, chapterIds: [], stage: 'roster-verified' })
   } catch { /* 名册失败不阻塞主分析，回退单遍模式 */ }
+  await checkpoint(options)
   const rosterDigest = verifiedRoster.length
     ? `\n【已确认出场人物名册（全书核验，按出场频次降序，抽取时必须使用这些规范名；每批遇到其中人物必须提取，不得改判为 term/system）】\n${verifiedRoster.slice(0, 60).map((entry) => `${entry.name}${entry.aliases.length ? `（又称：${entry.aliases.slice(0, 3).join('、')}）` : ''}${entry.role ? `｜${entry.role}` : ''}｜出场 ${entry.mentions} 次`).join('\n')}\n`
     : ''
@@ -320,6 +354,7 @@ ${manuscript}`
       if (smaller.length < 2) throw error
       const combined: z.infer<typeof batchSchema> = { entities: [], events: [], relations: [] }
       for (const [partIndex, part] of smaller.entries()) {
+        await checkpoint(options)
         const parsed = await analyzeGroup(part, `${label}（自适应拆分 ${partIndex + 1}/${smaller.length}）`, depth + 1)
         combined.entities.push(...parsed.entities)
         combined.events.push(...parsed.events)
@@ -328,18 +363,22 @@ ${manuscript}`
       return combined
     }
   }
-  for (const [batchIndex, group] of chapterBatches.entries()) {
-    while (options.shouldPause?.()) await new Promise((resolve) => setTimeout(resolve, 800))
+  const results = await mapBatches(chapterBatches, options, 'extracting', async (group, index) => {
     try {
-      const parsed = await analyzeGroup(group, `第 ${batchIndex + 1}/${chapterBatches.length} 批文稿分析`)
+      return await analyzeGroup(group, `第 ${index + 1}/${chapterBatches.length} 批文稿分析`)
+    } catch (error) {
+      if (!options.continueOnError) throw error
+      return { chapterIds: [...new Set(group.map(c => c.id))], message: (error as Error).message }
+    }
+  })
+  await checkpoint(options)
+  for (const parsed of results) {
+    if ('message' in parsed) failures.push(parsed)
+    else {
       entityRows.push(...parsed.entities)
       eventRows.push(...parsed.events)
       relationRows.push(...parsed.relations)
-    } catch (error) {
-      if (!options.continueOnError) throw error
-      failures.push({ chapterIds: [...new Set(group.map((chapter) => chapter.id))], message: (error as Error).message })
     }
-    await options.onProgress?.({ completed: batchIndex + 1, total: chapterBatches.length, chapterIds: group.map((chapter) => chapter.id), stage: 'extracting' })
   }
 
   const mergedEntities = mergeEntities(entityRows, relationRows)
@@ -354,6 +393,7 @@ ${manuscript}`
   const plotlines = (await structuredJson(plotSchema, `根据按叙事顺序排列的事件，归纳真实存在的剧情线。不要套用三幕式，不要凭空补情节。返回：
 {"plotlines":[{"name":"剧情线名称","type":"main|subplot|character|mystery|romance","summary":"核心问题、发展和当前状态","eventTitles":["完全匹配的事件名"]}]}
 至少有一条主线；只保留贯穿两个以上事件的线索。若没有足够事件，返回空数组。\n\n${digest}`, '剧情线归纳')).plotlines
+  await checkpoint(options)
   const relationKeys = new Set<string>()
   const relations = relationRows.filter((relation) => {
     const key = `${relation.from}|${relation.to}|${relation.type}`

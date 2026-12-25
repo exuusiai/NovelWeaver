@@ -461,7 +461,7 @@ export function SuperAgentCopilot({ ref, projectId, chapter, formatType, beat, n
       )}
 
       <Button className="one-click" onClick={runScene} disabled={running || committing || !chapter}>
-        {running ? <><Loader2 className="spin" size={15} />{generatedFrom.current && streamedProse && (ready || commitNotice) ? '后台盲测中…' : '正在写作…'}</> : paused ? '重新生成' : streamedProse ? '⚡ 换一版' : '⚡ 一键生成本章正文'}
+        {running ? <><Loader2 className="spin" size={15} />{generatedFrom.current && streamedProse && (ready || commitNotice) ? '后台盲测中…' : '正在写作…'}</> : paused ? '重新生成' : streamedProse ? '换一版' : '一键生成本章正文'}
       </Button>
       <label className="sa-check">
         <input type="checkbox" checked={autoWrite} disabled={running || committing} onChange={e => setAutoWrite(e.target.checked)} />

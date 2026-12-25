@@ -61,13 +61,24 @@ export async function analyzeProjectData(projectId: string, replaceCandidates = 
   const completedChapterIds = new Set<string>()
   let result: Awaited<ReturnType<typeof analyzeManuscript>>
   try {
-    if (jobId) updateAnalysisJob(jobId, { stage: 'extracting', progress: 22, message: `正在分批提取 ${chapters.length} 个章节的实体与事件` })
     result = await analyzeManuscript(chapters, {
+      concurrency: 2,
       continueOnError: Boolean(jobId),
-      shouldPause: () => jobId ? sql.get<{ status: string }>('SELECT status FROM analysis_jobs WHERE id = ?', jobId)?.status === 'paused' : false,
-      onProgress: ({ chapterIds }) => { if (jobId) { chapterIds.forEach((id) => completedChapterIds.add(id)); updateAnalysisJob(jobId, { stage: 'extracting', progress: 10 + Math.round(completedChapterIds.size / Math.max(chapters.length, 1) * 68), message: `已完成 ${completedChapterIds.size}/${chapters.length} 个章节`, result: { completedChapterIds: [...completedChapterIds], totalChapters: chapters.length } }) } },
+      shouldPause: () => jobId ? suspended(jobId) : false,
+      onProgress: ({ stage, completed, total, chapterIds }) => {
+        if (!jobId || suspended(jobId)) return
+        if (stage === 'roster') {
+          updateAnalysisJob(jobId, { stage, progress: 5 + Math.round(completed / total * 15), message: `正在核对人物名册 ${completed}/${total}` })
+        } else if (stage === 'extracting') {
+          chapterIds.forEach(id => completedChapterIds.add(id))
+          updateAnalysisJob(jobId, { stage, progress: 20 + Math.round(completed / total * 58),
+            message: `已分析 ${completed}/${total} 批 · ${completedChapterIds.size}/${chapters.length} 章`,
+            result: { completedChapterIds: [...completedChapterIds], totalChapters: chapters.length } })
+        }
+      },
     })
   } catch (error) {
+    if (error === canceled) throw error
     const stamp = sql.now()
     sql.run('INSERT INTO analysis_runs VALUES (?, ?, ?, ?, ?, ?)', sql.id(), projectId, 'failed', getModelStatus().model,
       JSON.stringify({ message: (error as Error).message }), stamp)
@@ -189,21 +200,43 @@ export async function analyzeProjectData(projectId: string, replaceCandidates = 
   return result
 }
 
-const activeAnalysisJobs = new Set<string>()
+// Only one candidate-set writer per project. Suspended workers retain their
+// in-memory batches and wait for a slot again on resume.
+const jobs = new Map<string, { started: boolean; onlyChapterIds?: string[] }>()
+const canceled = new Error('分析任务已取消')
+
+function suspended(id: string) {
+  const status = sql.get<{ status: string }>('SELECT status FROM analysis_jobs WHERE id=?', id)?.status
+  if (!status || status === 'canceled') throw canceled
+  return status !== 'running'
+}
+
+export function pumpAnalysis(projectId: string) {
+  const queue = sql.all<{ id: string; status: string; replace_candidates: number }>(
+    "SELECT id,status,replace_candidates FROM analysis_jobs WHERE project_id=? AND status IN ('queued','running') ORDER BY rowid", projectId)
+  if (queue.some(row => row.status === 'running' && jobs.has(row.id))) return
+  const row = queue.find(row => jobs.has(row.id))
+  if (!row) return
+  const job = jobs.get(row.id)!
+  updateAnalysisJob(row.id, { status: 'running', message: '正在分析' })
+  if (job.started) return
+  job.started = true
+  const task = row.replace_candidates === -1 ? runSecondPassJob(row.id, projectId)
+    : analyzeProjectData(projectId, Boolean(row.replace_candidates) && !job.onlyChapterIds?.length, row.id, job.onlyChapterIds)
+  void task.catch(error => updateAnalysisJob(row.id, {
+    status: 'failed', stage: 'failed', progress: 100, message: '分析失败，请检查配置后重试。', error: (error as Error).message,
+  })).finally(() => {
+    jobs.delete(row.id)
+    pumpAnalysis(projectId)
+  })
+}
 
 export function startAnalysisJob(jobId: string, onlyChapterIds?: string[]) {
-  if (activeAnalysisJobs.has(jobId)) return
-  const job = sql.get<{ project_id: string; replace_candidates: number }>('SELECT project_id, replace_candidates FROM analysis_jobs WHERE id = ?', jobId)
+  const job = sql.get<{ project_id: string }>("SELECT project_id FROM analysis_jobs WHERE id=? AND status='queued'", jobId)
   if (!job) return
-  activeAnalysisJobs.add(jobId)
-  setImmediate(() => {
-    const status = sql.get<{ status: string }>('SELECT status FROM analysis_jobs WHERE id=?', jobId)?.status
-    if (!status || ['paused', 'canceled'].includes(status)) { activeAnalysisJobs.delete(jobId); return }
-    const task = job.replace_candidates === -1 ? runSecondPassJob(jobId, job.project_id) : analyzeProjectData(job.project_id, Boolean(job.replace_candidates) && !onlyChapterIds?.length, jobId, onlyChapterIds)
-    void task.catch(error => updateAnalysisJob(jobId, {
-      status: 'failed', stage: 'failed', progress: 100, message: '分析失败，请检查配置后重试。', error: (error as Error).message,
-    })).finally(() => activeAnalysisJobs.delete(jobId))
-  })
+  const projectId = job.project_id
+  if (!jobs.has(jobId)) jobs.set(jobId, { started: false, onlyChapterIds })
+  setImmediate(() => pumpAnalysis(projectId))
 }
 
 async function runSecondPassJob(jobId: string, projectId: string) {
@@ -211,8 +244,14 @@ async function runSecondPassJob(jobId: string, projectId: string) {
     updateAnalysisJob(jobId, { status: 'running', stage: 'second-pass', progress: 10, message: '正在独立复核实体与事件' })
     const chapters = sql.all<{ id: string; title: string; content: string }>('SELECT id, title, content FROM chapters WHERE project_id = ? AND LENGTH(TRIM(content)) > 0 ORDER BY position', projectId)
     if (!chapters.length) throw new Error('没有可复核的章节正文。')
-    const second = await analyzeManuscript(chapters, { continueOnError: true, shouldPause: () => sql.get<{ status: string }>('SELECT status FROM analysis_jobs WHERE id = ?', jobId)?.status === 'paused', onProgress: ({ completed, total }) => updateAnalysisJob(jobId, { progress: 10 + Math.round(completed / total * 75), message: `复核进度 ${completed}/${total}` }) })
-    if (sql.get<{ status: string }>('SELECT status FROM analysis_jobs WHERE id=?', jobId)?.status === 'canceled') return
+    const second = await analyzeManuscript(chapters, {
+      concurrency: 2, continueOnError: true, shouldPause: () => suspended(jobId),
+      onProgress: ({ completed, total, stage }) => {
+        if (!suspended(jobId) && stage === 'extracting')
+          updateAnalysisJob(jobId, { progress: 10 + Math.round(completed / total * 75), message: `复核进度 ${completed}/${total}` })
+      },
+    })
+    if (suspended(jobId)) return
     const primaryEntities = sql.all<{ name: string; type: string }>('SELECT name, type FROM entities WHERE project_id = ?', projectId)
     const primaryEvents = sql.all<{ title: string }>('SELECT title FROM events WHERE project_id = ?', projectId)
     const entityKeys = new Set(primaryEntities.map((item) => `${item.type}:${item.name.toLowerCase()}`)); const eventKeys = new Set(primaryEvents.map((item) => item.title.toLowerCase()))
@@ -230,6 +269,15 @@ async function runSecondPassJob(jobId: string, projectId: string) {
 // 避免 INSERT 列清单在各处漂移（曾因新增 import_revision 出现占位符数量错位）。
 export function createAnalysisJob(projectId: string, options: { status?: string; message?: string; error?: string; replaceCandidates?: boolean; stage?: string } = {}) {
   const revision = sql.get<{ r: number }>('SELECT import_revision r FROM projects WHERE id=?', projectId)?.r ?? 0
+  if (!options.status || options.status === 'queued') {
+    const previous = sql.all<{ id: string; status: string }>(
+      "SELECT id,status FROM analysis_jobs WHERE project_id=? AND status IN ('paused','running','queued')", projectId)
+    for (const row of previous) {
+      if (row.status !== 'paused' && jobs.has(row.id)) continue
+      updateAnalysisJob(row.id, { status: 'canceled', stage: 'canceled', message: '已由新的分析任务接替' })
+      jobs.delete(row.id)
+    }
+  }
   const jobId = sql.id(); const stamp = sql.now()
   sql.run(`INSERT INTO analysis_jobs (id, project_id, status, stage, progress, message, error, replace_candidates, result, created_at, updated_at, import_revision)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, jobId, projectId, options.status ?? 'queued', options.stage ?? 'queued', 0,

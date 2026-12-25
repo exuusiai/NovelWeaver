@@ -1,4 +1,4 @@
-import { useActivity, useJobActivity } from '../activity-context'
+import { useActivities, useActivity, useJobActivity } from '../activity-context'
 import { useEffect, useRef, useState } from 'react'
 import { AlertTriangle, CheckCircle2, CirclePause, CirclePlay, FlaskConical, Gauge, Loader2, RefreshCw, RotateCcw, SearchCheck, Sparkles } from 'lucide-react'
 import { userMessage, api, post } from '../api'
@@ -29,12 +29,21 @@ export function AnalysisCenter() {
       setLoadError(''); setJobs(jobRows); setQuality(qualityData)
     } catch (error) { if (request === version.current) setLoadError((error as Error).message) }
   }
-  useEffect(() => { load() }, [projectId])
+  const watchers = useActivities().routes['/analysis']?.running.length ?? 0
+  const active = jobs.some(job => job.status === 'queued' || job.status === 'running')
+  useEffect(() => { void load() }, [projectId, watchers])
   useEffect(() => {
-    if (loadError || !jobs.some((job) => ['queued', 'running', 'paused'].includes(job.status))) return
-    const timer = window.setTimeout(load, 1400)
-    return () => window.clearTimeout(timer)
-  }, [jobs, projectId, loadError])
+    if (!active && !loadError) return
+    let stopped = false
+    let timer: number
+    const poll = async () => {
+      await load()
+      if (!stopped) schedule()
+    }
+    const schedule = () => { timer = window.setTimeout(poll, loadError ? 4000 : 1400) }
+    schedule()
+    return () => { stopped = true; window.clearTimeout(timer) }
+  }, [projectId, active, loadError])
   const start = async () => { setBusy(true); setNotice(''); try { await post(`/api/projects/${projectId}/analysis/jobs`, { replaceCandidates: true }); await load() } catch (error) { setNotice((error as Error).message) } finally { setBusy(false) } }
   const secondPass = async () => { setBusy(true); setNotice(''); try { await post(`/api/projects/${projectId}/analysis/second-pass`, {}); await load() } catch (error) { setNotice((error as Error).message) } finally { setBusy(false) } }
   const act = async (job: AnalysisJob, action: 'pause' | 'resume' | 'retry') => { setNotice(''); try { await post(`/api/analysis/jobs/${job.id}/${action}`, {}); await load() } catch (error) { setNotice((error as Error).message) } }
@@ -57,15 +66,14 @@ export function AnalysisCenter() {
     } catch (error) { setNotice(signal.aborted ? '已暂停，已完成的摘要已保留。' : `摘要重写中止：${(error as Error).message}`) }
     finally { setSummarizing(false) }
   })
-  useJobActivity(busy || (!loadError && jobs.some(job => ['queued', 'running'].includes(job.status))))
-  const hasActiveJob = jobs.some(job => ['queued', 'running', 'paused'].includes(job.status))
+  useJobActivity(busy || active)
   const latestAudit = quality?.audits[0]
   return <div className="analysis-page">
-    <section className="analysis-hero"><div><span><FlaskConical size={24} /></span><div><h2>文稿分析中心</h2><p>分批执行、断点控制、失败重试与独立质量复核。</p></div></div><div><Button variant="secondary" onClick={rewriteSummaries} disabled={busy || summarizing}><Sparkles size={15} /> 重写章节摘要</Button><Button variant="secondary" onClick={secondPass} disabled={busy || summarizing || hasActiveJob}><SearchCheck size={15} /> 独立二次分析</Button><Button onClick={start} disabled={busy || summarizing || hasActiveJob}>{busy ? <Loader2 className="spin" size={15} /> : <RefreshCw size={15} />} 开始完整分析</Button></div></section>
+    <section className="analysis-hero"><div><span><FlaskConical size={24} /></span><div><h2>文稿分析中心</h2><p>分批执行、断点控制、失败重试与独立质量复核。</p></div></div><div><Button variant="secondary" onClick={rewriteSummaries} disabled={summarizing}><Sparkles size={15} /> 重写章节摘要</Button><Button variant="secondary" onClick={secondPass} disabled={busy}><SearchCheck size={15} /> 独立二次分析</Button><Button onClick={start} disabled={busy}>{busy ? <Loader2 className="spin" size={15} /> : <RefreshCw size={15} />} 开始完整分析</Button></div></section>
     {summarizing && <Button variant="secondary" onClick={activity.pause}>暂停并重新编辑</Button>}
     {loadError && <p role="alert">{loadError}<Button onClick={load}>重试读取</Button></p>}
     {notice && <p className="analysis-notice">{notice}</p>}
-    {!loadError && jobs.some((job) => ['queued', 'running'].includes(job.status)) && <LoadingState label="后台任务正在推进；离开本页不会中断" />}
+    {!loadError && active && <LoadingState label="后台任务正在推进；离开本页不会中断" />}
     <section className="quality-grid">
       <QualityCard icon={<Gauge />} value={`${quality?.metrics.evidenceCoverage ?? 0}%`} label="实体证据覆盖" detail={`${quality?.metrics.entities ?? 0} 个实体`} />
       <QualityCard icon={<CheckCircle2 />} value={`${quality?.metrics.eventChapterCoverage ?? 0}%`} label="事件章节关联" detail={`${quality?.metrics.chapters ?? 0} 个章节`} />
@@ -76,7 +84,7 @@ export function AnalysisCenter() {
         : (quality?.metrics.staleChapters as Array<{ title: string }> | undefined)?.slice(0, 2).map((chapter) => chapter.title).join('、') || '全部章节分析结果与正文一致'} />
       <QualityCard icon={<FlaskConical />} value={(quality?.metrics.estimatedInputTokens ?? 0).toLocaleString()} label="估算输入 Token" detail="按中文字符近似，实际以服务商账单为准" />
     </section>
-    <div className="analysis-grid"><section className="surface job-list"><header><div><h3>分析任务</h3><p>最近 20 次执行记录</p></div><span>{jobs.length} 条</span></header>{jobs.map((job) => <article key={job.id}><div className="job-head"><div><Badge tone={job.status === 'completed' ? 'teal' : job.status === 'failed' || job.status === 'partial' ? 'red' : job.status === 'paused' ? 'amber' : 'blue'}>{statusLabel(job.status)}</Badge><strong>{job.replace_candidates === -1 ? '独立二次分析' : '文稿结构化分析'}</strong></div><time>{new Date(job.created_at).toLocaleString('zh-CN')}</time></div><div className="job-progress"><i style={{ width: `${job.progress}%` }} /></div><p>{job.error ? userMessage(job.error) : job.message}</p><footer><span>{job.progress}%{job.result?.failures?.length ? ` · ${job.result.failures.length} 个失败批次` : ''}</span><div>{['queued', 'running'].includes(job.status) && <Button variant="ghost" onClick={() => act(job, 'pause')}><CirclePause size={14} /> 暂停</Button>}{job.status === 'paused' && <Button variant="ghost" onClick={() => act(job, 'resume')}><CirclePlay size={14} /> 继续</Button>}{['failed', 'partial'].includes(job.status) && <Button variant="secondary" disabled={busy || hasActiveJob} onClick={() => act(job, 'retry')}><RotateCcw size={14} /> 重试失败章节</Button>}</div></footer></article>)}</section>
+    <div className="analysis-grid"><section className="surface job-list"><header><div><h3>分析任务</h3><p>最近 20 次执行记录</p></div><span>{jobs.length} 条</span></header>{jobs.map((job) => <article key={job.id}><div className="job-head"><div><Badge tone={job.status === 'completed' ? 'teal' : job.status === 'failed' || job.status === 'partial' ? 'red' : job.status === 'paused' ? 'amber' : 'blue'}>{statusLabel(job.status)}</Badge><strong>{job.replace_candidates === -1 ? '独立二次分析' : '文稿结构化分析'}</strong></div><time>{new Date(job.created_at).toLocaleString('zh-CN')}</time></div><div className="job-progress"><i style={{ width: `${job.progress}%` }} /></div><p>{job.error ? userMessage(job.error) : job.message}</p><footer><span>{job.progress}%{job.result?.failures?.length ? ` · ${job.result.failures.length} 个失败批次` : ''}</span><div>{['queued', 'running'].includes(job.status) && <Button variant="ghost" onClick={() => act(job, 'pause')}><CirclePause size={14} /> 暂停</Button>}{job.status === 'paused' && <Button variant="ghost" onClick={() => act(job, 'resume')}><CirclePlay size={14} /> 继续</Button>}{['failed', 'partial'].includes(job.status) && <Button variant="secondary" disabled={busy} onClick={() => act(job, 'retry')}><RotateCcw size={14} /> 重试失败章节</Button>}</div></footer></article>)}</section>
       <aside className="surface disagreement-panel"><header><div><h3>二次分析分歧</h3><p>不会自动写入正史</p></div>{latestAudit && <Badge tone="amber">{latestAudit.disagreements.length} 项</Badge>}</header>{latestAudit?.disagreements.length ? latestAudit.disagreements.map((item, index) => <article key={`${item.kind}-${item.label}-${index}`}><Badge>{item.kind === 'missing_entity' ? '遗漏实体' : '遗漏事件'}</Badge><strong>{item.label}</strong><p>{item.detail}</p></article>) : <div className="panel-empty"><SearchCheck size={24} /><p>运行独立二次分析后，在这里审阅与主分析不一致的内容。</p></div>}</aside></div>
   </div>
 }

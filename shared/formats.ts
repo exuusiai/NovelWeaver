@@ -32,18 +32,20 @@ export const maxParts = 100
 export const maxUnits = 1000
 
 type PlannedProject = {
+  planningPolicy?: import('./planning.ts').PlanningPolicy
   format_type?: unknown; word_goal?: unknown; planned_parts?: unknown; units_per_part?: unknown
 }
 
 export function plannedUnitWords(project?: PlannedProject) {
+  if (project?.planningPolicy) return project.planningPolicy.targetWordsPerChapter
   const total = Number(project?.planned_parts) * Number(project?.units_per_part)
   return total > 0 && project?.word_goal ? Math.max(1, Math.round(Number(project.word_goal) / total)) : undefined
 }
 
 export function blueprintSummary(project: PlannedProject) {
   const [part, unit] = structureUnits[longFormat(String(project.format_type))]
-  const parts = Number(project.planned_parts)
-  const units = Number(project.units_per_part)
+  const parts = project.planningPolicy?.plannedVolumes ?? Number(project.planned_parts)
+  const units = project.planningPolicy?.plannedChaptersPerVolume ?? Number(project.units_per_part)
   const words = Number(project.word_goal)
   if (!parts || !units || !words) return ''
   return `目标 ${words} 字，预计 ${parts} ${part}，每${part} ${units} ${unit}，共 ${parts * units} ${unit}，每${unit}约 ${plannedUnitWords(project)} 字。`

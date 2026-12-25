@@ -1,3 +1,4 @@
+import { PlanningRules } from '../components/PlanningRules'
 import { useActivity } from '../activity-context'
 import { useLocation } from 'react-router-dom'
 import { OutlineTree, type OutlineChapter } from '../components/OutlineTree'
@@ -239,15 +240,15 @@ export function PlotBoard() {
       {!initializing && <Button variant="ghost" onClick={dismissBootstrap}>关闭</Button>}
     </div>}
     <nav className="outline-tabs" aria-label="大纲与故事线">
-      {Object.entries({ tree: '大纲拆分', ledger: '伏笔台账（8阶段）与故事线脉络', timeline: '事件时间轴' }).map(([id, label]) =>
+      {Object.entries({ tree: '大纲拆分', ledger: '伏笔台账与故事线', timeline: '事件时间轴' }).map(([id, label]) =>
         <button key={id} aria-pressed={tab === id} disabled={locked && tab !== id} onClick={() => setTab(id)}>{label}</button>)}
     </nav>
+    {tab !== 'timeline' && <PlanningRules chapterCount={tab === 'tree' ? chapters.length : undefined} />}
     {tab === 'tree' && <>
       <BookPipeline outlines={outlines} volumes={volumes} chapters={chapters} disabled={locked}
         setRunning={setWritingBook} refresh={load}
         onSaved={(chapter, words) => setChapters(rows => rows.map(c => c.id === chapter.id ? { ...c, word_count: words } : c))} />
       <section className="surface outline-workbench">
-        {project?.planned_parts && <p className="plan-caption">{blueprintSummary(project)}</p>}
         <header>
           <div><span className="level-number">01</span><h2>全书总大纲</h2>
             {activeOutline && <select aria-label="大纲版本" className="input outline-version" disabled={locked}
@@ -257,9 +258,9 @@ export function PlotBoard() {
             </select>}
           </div>
           <div>
-            <Button variant="secondary" onClick={generateOutline} disabled={locked}>{generating ? '正在生成…' : '✨ 一键生成全书大纲'}</Button>
+            <Button variant="secondary" onClick={generateOutline} disabled={locked}>{generating ? '正在生成…' : '一键生成全书大纲'}</Button>
             <Button variant="secondary" onClick={() => split()} disabled={locked || activeOutline?.status !== 'current'}>
-              {pending === 'book' ? '正在拆分…' : '✨ 一键拆分为分卷细纲'}
+              {pending === 'book' ? '正在拆分…' : '一键拆分为分卷细纲'}
             </Button>
             <Button onClick={() => split(undefined, true)} disabled={locked || activeOutline?.status !== 'current'}>
               {pending === 'full' ? '正在逐卷拆分…' : '一键拆分全书至逐章细纲'}
@@ -421,7 +422,7 @@ function GuideStage({ guideStep, guide, setGuide, suggestion, generating, autoco
     </div>
   </section> : <div className="guide-ai">
     <p>先审阅建议，采纳后再填入「{guideSteps[guideStep].label}」。</p>
-    <Button variant="secondary" onClick={autocomplete} disabled={generating}>✨ AI 补全本步</Button>
+    <Button variant="secondary" onClick={autocomplete} disabled={generating}>AI 补全本步</Button>
   </div>
   const step = guideSteps[guideStep]
   const hints = [

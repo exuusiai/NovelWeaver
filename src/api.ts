@@ -52,7 +52,7 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   try {
     // A book request may contain many sequential model calls, each with
     // its own server deadline and retries. Leave cancellation to the author.
-    const timeout = path.endsWith('/split-volumes') ? 0 : path.endsWith('/split-chapters') ? 500000
+    const timeout = /\/(split-volumes|split-chapters|decompose)$/.test(path) ? 0
       : init.method === 'POST' ? 270000 : 30000
     const response = await request(path, init, timeout)
     if (response.status === 204) return undefined as T

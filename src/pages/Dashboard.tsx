@@ -1,3 +1,4 @@
+import { useManuscriptAnalysis } from '../use-manuscript-analysis'
 import { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { ArrowRight, BookOpen, Boxes, Download, FileUp, GitBranch, Lightbulb, ListChecks, ListRestart, Loader2, Plus, RefreshCw, Scissors, ShieldAlert, Sparkles, Trash2 } from 'lucide-react'
@@ -37,6 +38,7 @@ export function Dashboard() {
   }
   useEffect(() => { load() }, [projectId])
 
+  const { followImport } = useManuscriptAnalysis(projectId, load)
   const previewFile = async (file?: File) => {
     if (!file) return
     setImporting(true); setNotice('正在解析文稿并准备章节边界预览…')
@@ -51,6 +53,7 @@ export function Dashboard() {
     try {
       await patch(`/api/projects/${projectId}/import/previews/${preview.id}`, { chapters: preview.chapters })
       const result = await post<{ chapters: number; analysisJobId: string; analysisQueued: boolean }>(`/api/projects/${projectId}/import/previews/${preview.id}/commit`, { replace: replaceRef.current })
+      if (result.analysisQueued) void followImport(result.analysisJobId)
       setPreview(null); setNotice(`已导入 ${result.chapters} 个章节；${result.analysisQueued ? '分析任务已进入后台，可在分析中心查看。' : '配置模型后可到分析中心重试。'}`); replaceRef.current = false
       await Promise.all([load(), reloadProjects()])
     } catch (caught) { setNotice((caught as Error).message) } finally { setImporting(false) }

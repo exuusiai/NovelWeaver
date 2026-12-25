@@ -6,12 +6,14 @@ import type { AnalysisJob } from './types'
 // Keep following the durable job until completion, pause or failure.
 export function useManuscriptAnalysis(projectId: string, refresh: () => Promise<void>) {
   const [analyzing, setAnalyzing] = useState(false)
+  const [tracking, setTracking] = useState(false)
   useJobActivity(analyzing)
+  useJobActivity(tracking, '/analysis')
   const [analysisNotice, setAnalysisNotice] = useState('')
   const active = useRef<AbortController | null>(null)
   useEffect(() => () => active.current?.abort(), [projectId])
 
-  const analyzeManuscript = async () => {
+  const analyzeManuscript = async (importJobId?: string) => {
     if (active.current) return
     const controller = new AbortController()
     active.current = controller
@@ -19,7 +21,9 @@ export function useManuscriptAnalysis(projectId: string, refresh: () => Promise<
     setAnalyzing(true)
     setAnalysisNotice('')
     try {
-      let job = await post<AnalysisJob>(`/api/projects/${projectId}/analysis/jobs`, { replaceCandidates: true }, signal)
+      let job = importJobId ? await api<AnalysisJob>(`/api/analysis/jobs/${importJobId}`, { signal })
+        : await post<AnalysisJob>(`/api/projects/${projectId}/analysis/jobs`, { replaceCandidates: true }, signal)
+      setTracking(true)
       while (job.status === 'queued' || job.status === 'running') {
         setAnalysisNotice(`${job.message}（${job.progress}%）`)
         await new Promise(resolve => window.setTimeout(resolve, 1400))
@@ -37,8 +41,8 @@ export function useManuscriptAnalysis(projectId: string, refresh: () => Promise<
       if (!signal.aborted) setAnalysisNotice(`${(error as Error).message} 请前往分析中心查看任务状态。`)
     } finally {
       active.current = null
-      if (!signal.aborted) setAnalyzing(false)
+      if (!signal.aborted) { setAnalyzing(false); setTracking(false) }
     }
   }
-  return { analyzing, analysisNotice, analyzeManuscript }
+  return { analyzing, analysisNotice, analyzeManuscript: () => analyzeManuscript(), followImport: analyzeManuscript }
 }

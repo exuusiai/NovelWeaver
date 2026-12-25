@@ -1,3 +1,4 @@
+import { readPolicy } from '../planning-policy.ts'
 import { chapterSubject, numberedTitle } from '../../shared/formats.ts'
 import { Router } from 'express'
 import { z } from 'zod'
@@ -94,7 +95,7 @@ storyRouter.post('/api/outlines/:outlineId/decompose', asyncRoute(async (req, re
   if (!getModelStatus().configured) throw Object.assign(new Error('需要先配置可用的模型 API，才能把大纲可靠地拆分为剧情线和章节细纲。'), { status: 409, code: 'MODEL_REQUIRED' })
   const project = requireProject(outline.project_id)
   const started = Date.now()
-  const plan = await decomposeOutline({ projectName: String(project.name), premise: String(project.premise), outline: outline.content, format: String(project.format_type), beats: projectBeats(outline.project_id), lines: planningContext(outline.project_id).lines, signal: disconnectSignal(res) })
+  const plan = await decomposeOutline({ planningPolicy: readPolicy(outline.project_id), projectName: String(project.name), premise: String(project.premise), outline: outline.content, format: String(project.format_type), beats: projectBeats(outline.project_id), lines: planningContext(outline.project_id).lines, signal: disconnectSignal(res) })
   res.json({ plan, elapsedMs: Date.now() - started, sourceOutline: { id: outline.id, title: outline.title } })
 }))
 
@@ -245,7 +246,7 @@ function planningContext(projectId: string) {
     "SELECT id,content FROM story_outlines WHERE project_id=? AND status='current'", projectId)
   const lines = sql.all<{ name: string }>("SELECT name FROM plotlines WHERE project_id=? ORDER BY type='main' DESC,created_at", projectId)
   return {
-    bookId: book?.id, outline: book?.content ?? '', lines: lines.map(l => l.name),
+    planningPolicy: readPolicy(projectId), bookId: book?.id, outline: book?.content ?? '', lines: lines.map(l => l.name),
     name: String(project.name), premise: String(project.premise), format: String(project.format_type),
   }
 }

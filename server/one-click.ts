@@ -1,4 +1,5 @@
-import { blueprintSummary, plannedUnitWords } from '../shared/formats.ts'
+import { readPolicy } from './planning-policy.ts'
+import { blueprintSummary } from '../shared/formats.ts'
 import { excerpt } from './excerpt.ts'
 import { parseModelJson } from './analyzer.ts'
 import { buildGenreContract, validateGenreAlignment, type GenreContract } from './genre-guard.ts'
@@ -121,7 +122,7 @@ function checkEmpty(projectId: string) {
 }
 
 export async function oneClick(projectId: string, scope: Scope, input: z.infer<typeof creationInput>, signal?: AbortSignal) {
-  const project = requireProject(projectId)
+  const project = Object.assign(requireProject(projectId), { planningPolicy: readPolicy(projectId) })
   if (scope === 'bootstrap') checkEmpty(projectId)
   const profile = getFormatProfile(String(project.format_type))
   const scale = blueprintSummary(project)
@@ -141,7 +142,7 @@ export async function oneClick(projectId: string, scope: Scope, input: z.infer<t
   else {
     const schema = scope === 'bootstrap' ? starter : scope === 'beats' ? sequence : world
     const task = {
-      bootstrap: '尊重作者的预计规模 plannedStructure，构思书名和核心命题，设计主线和人物支线（含转折与结局方向）、人物与世界规则、开篇节拍和两处伏笔。每条剧情线至少分配一个节拍。',
+      bootstrap: '尊重作者的预计规模 plannedStructure，构思书名和核心命题，设计主线和人物支线（含转折与结局方向）、人物与世界规则、开篇节拍，按照 planningPolicy 的密度和阶段规划伏笔。每条剧情线至少分配一个节拍。',
       beats: '承接已有事件追加新节拍，plotline 使用已有剧情线名称，若没有剧情线则统一使用「主线」。',
       world: '补充新角色和地点、道具或世界规则，避免与已有名称重复。',
     }[scope]
@@ -153,7 +154,7 @@ plotline 填剧情线全名，beatType 可选 ${profile.beatTypes.map(b => b.id)
 ${JSON.stringify(z.toJSONSchema(schema))}`
     const prompt = JSON.stringify({
       name: String(project.name).slice(0, 160), genre: String(project.genre).slice(0, 400),
-      plannedStructure: scale || undefined,
+      planningPolicy: project.planningPolicy, plannedStructure: scale || undefined,
       premise: excerpt(String(project.premise), 2000),
       prompt: excerpt(input.prompt, 6000), reference: excerpt(input.reference, scope === 'bootstrap' ? 8000 : 3000),
       plotlines: lines.map(({ name, summary }) => [name.slice(0, 80), summary.slice(0, 100)]),
@@ -196,7 +197,8 @@ ${JSON.stringify(z.toJSONSchema(schema))}`
   return db.transaction(() => {
     const current = requireProject(projectId)
     if (scope === 'bootstrap') checkEmpty(projectId)
-    if (current.word_goal !== project.word_goal || current.format_type !== project.format_type || current.genre !== project.genre || current.premise !== project.premise || current.name !== project.name)
+    if (JSON.stringify(readPolicy(projectId)) !== JSON.stringify(project.planningPolicy) ||
+        current.word_goal !== project.word_goal || current.format_type !== project.format_type || current.genre !== project.genre || current.premise !== project.premise || current.name !== project.name)
       throw Object.assign(new Error('项目已修改，请按最新内容重新生成。'), { status: 409 })
     const stamp = sql.now()
     const undoId = scope === 'bootstrap' ? undefined : sql.id()
@@ -244,8 +246,6 @@ ${JSON.stringify(z.toJSONSchema(schema))}`
       result.beats?.forEach((item, i) => {
         const id = sql.id()
         const { chapterId, volumeId } = createNumberedChapter(projectId, profile.id, item, stamp)
-        const target = plannedUnitWords(project)
-        if (target) sql.run('UPDATE chapters SET target_words=? WHERE id=?', target, chapterId)
         const type = profile.beatTypes.find(t => t.id === item.beatType)?.id ?? profile.beatTypes[i % profile.beatTypes.length].id
         sql.run(`INSERT INTO story_beats (id,project_id,plotline_id,chapter_id,volume_id,title,beat_type,order_index,goal,conflict,turn,
           can_write,secret_constraints,target_reader_effect,format_meta,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,

@@ -1,9 +1,11 @@
+import { readPolicy } from './planning-policy.ts'
 import { sql } from './db.ts'
 import { decodeRow } from './routes/helpers.ts'
 
 // Full-project JSON payload shared by the export route and the backup scheduler.
 export function buildProjectExport(projectId: string) {
   return {
+    planningPolicy: readPolicy(projectId),
     project: sql.get('SELECT * FROM projects WHERE id = ?', projectId),
     chapters: sql.all('SELECT * FROM chapters WHERE project_id = ? ORDER BY position', projectId),
     volumes: sql.all('SELECT * FROM volumes WHERE project_id = ? ORDER BY order_index', projectId),

@@ -1,3 +1,4 @@
+import { ledgerIndex, ledgerKeys, planningPolicy } from '../../shared/planning'
 import { useActivity } from '../activity-context'
 import { longFormat } from '../../shared/formats'
 import { modes } from '../formats'
@@ -13,19 +14,6 @@ import { useProject } from '../project-context'
 import type { Chapter, FormatProfile, Entity, ForeshadowingV2, Plotline, StoryBeat } from '../types'
 import { Badge, Button, EmptyState, Field, Input, LoadingState, Modal, Textarea, tooltip } from '../components/ui'
 
-const STAGE_LABELS: Record<string, string> = {
-  idea: '提出想法',
-  scheduled: '已安排',
-  planted: '已植入',
-  noticed: '读者注意',
-  reinforced: '再次强化',
-  partial_reveal: '部分揭示',
-  paid_off: '正式回收',
-  retro_verified: '公平回溯',
-}
-
-const STAGE_ORDER = ['idea', 'scheduled', 'planted', 'noticed', 'reinforced', 'partial_reveal', 'paid_off', 'retro_verified']
-
 function parseJsonList(raw: string): string[] {
   try {
     const parsed = JSON.parse(raw || '[]')
@@ -37,6 +25,9 @@ function parseJsonList(raw: string): string[] {
 
 export function StorylineStudio() {
   const { projectId, project, reloadProjects } = useProject()
+  const policy = project?.planningPolicy ?? planningPolicy(project?.word_goal ?? 100000)
+  const stages = ledgerKeys(policy)
+  const labels = policy.foreshadowingStages
   const navigate = useNavigate()
   const [formats, setFormats] = useState<FormatProfile[]>([])
   const [plotlines, setPlotlines] = useState<Plotline[]>([])
@@ -186,11 +177,12 @@ export function StorylineStudio() {
     await load()
   }
 
+  const currentStage = clueDraft ? stages[ledgerIndex(policy, clueDraft.stage, clueDraft.status === 'resolved')] : undefined
   const saveClueMeta = async () => {
     if (!clueDraft) return
     await patch(`/api/foreshadowing/${clueDraft.id}/meta`, {
       title: clueDraft.title,
-      stage: clueDraft.stage,
+      stage: currentStage,
       authorTruth: clueDraft.author_truth,
       targetReaderEffect: clueDraft.target_reader_effect,
       misdirectionPlan: clueDraft.misdirection_plan,
@@ -348,7 +340,7 @@ export function StorylineStudio() {
       <section className="foreshadowing-v2-section">
         <header className="section-bar">
           <div>
-            <h3><Sparkles size={16} /> 8 阶段伏笔台账与健康预警</h3>
+            <h3><Sparkles size={16} /> 伏笔台账 · {stages.length} 阶段</h3>
             <span>伏笔不仅记录“写了什么”，更追踪盲测读者的注意度与前文铺垫证据链</span>
           </div>
         </header>
@@ -368,8 +360,8 @@ export function StorylineStudio() {
               <div className="form-grid">
                 <Field label="伏笔标题"><Input value={clueDraft.title} onChange={e => setClueDraft({ ...clueDraft, title: e.target.value })} /></Field>
                 <Field label="当前阶段">
-                  <select className="input" value={clueDraft.stage} onChange={(e) => setClueDraft({ ...clueDraft, stage: e.target.value })}>
-                    {STAGE_ORDER.map((s) => <option key={s} value={s}>{STAGE_LABELS[s]}</option>)}
+                  <select className="input" value={currentStage} onChange={(e) => setClueDraft({ ...clueDraft, stage: e.target.value })}>
+                    {stages.map((s, i) => <option key={s} value={s}>{labels[i]}</option>)}
                   </select>
                 </Field>
                 <Field label="作者知道的真相（物理隔离，Blind Reader 不可见）">
@@ -387,24 +379,24 @@ export function StorylineStudio() {
                 <Button onClick={saveClueMeta} disabled={!clueDraft.title.trim()}>保存伏笔台账</Button>
               </div>
             </article>
-            const stageIdx = Math.max(0, STAGE_ORDER.indexOf(clue.stage || 'idea'))
+            const stageIdx = ledgerIndex(policy, clue.stage, clue.status === 'resolved')
             const evidenceCount = parseJsonList(clue.evidence_refs).length
             return (
               <article key={clue.id} className="clue-card">
                 <div className="clue-card-head">
                   <strong>{clue.title}</strong>
-                  <Badge tone={stageIdx >= 6 ? 'teal' : 'amber'}>{STAGE_LABELS[clue.stage] || clue.stage}</Badge>
+                  <Badge tone={clue.status === 'resolved' ? 'teal' : 'amber'}>{labels[stageIdx]}</Badge>
                 </div>
                 <div className="stage-bar">
-                  {STAGE_ORDER.map((s, i) => (
-                    <i key={s} className={i <= stageIdx ? 'filled' : ''} title={STAGE_LABELS[s]} />
+                  {stages.map((s, i) => (
+                    <i key={s} className={i <= stageIdx ? 'filled' : ''} title={labels[i]} />
                   ))}
                 </div>
                 <p className="clue-truth"><strong>作者真相（隔离）：</strong>{clue.author_truth || clue.notes || '点击补充作者真相与预期读者反应'}</p>
                 <div className="clue-meta">
                   <span>读者显著度：{clue.actual_reader_salience}</span>
                   <span>原文证据：{evidenceCount} 条</span>
-                  <Button variant="ghost" onClick={() => setClueDraft({ ...clue })}>微调</Button>
+                  <Button variant="ghost" onClick={() => setClueDraft({ ...clue, stage: stages[stageIdx] })}>微调</Button>
                 </div>
               </article>
             )

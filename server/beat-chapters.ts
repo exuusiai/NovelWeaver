@@ -1,6 +1,6 @@
 import { numberedTitle } from '../shared/formats.ts'
 import { sql } from './db.ts'
-import { getFormatProfile } from './formats.ts'
+import { readPolicy } from './planning-policy.ts'
 import { bindChapterToVolume, ensureDefaultVolume, reorderPositionsByVolume } from './routes/helpers.ts'
 
 export interface BeatOutline {
@@ -24,7 +24,7 @@ export function createNumberedChapter(projectId: string, format: string, beat: B
     throw Object.assign(new Error('章节顺序已变化，请刷新后重试。'), { status: 409 })
   sql.run(`INSERT INTO chapters (id,project_id,title,position,status,target_words,created_at,updated_at)
     VALUES (?,?,?,?,?,?,?,?)`, chapterId, projectId, numberedTitle(format, position + 1, beat?.title),
-    position, adoption ? 'draft' : 'planned', getFormatProfile(format).defaultTargetWords, stamp, stamp)
+    position, adoption ? 'draft' : 'planned', readPolicy(projectId).targetWordsPerChapter, stamp, stamp)
   sql.run('INSERT INTO chapter_marks (chapter_id,project_id,updated_at) VALUES (?,?,?)', chapterId, projectId, stamp)
   if (beat) sql.run(`INSERT INTO chapter_outlines (chapter_id,project_id,content,status,created_at,updated_at)
     VALUES (?,?,?,'active',?,?)`, chapterId, projectId, beatOutline(beat), stamp, stamp)

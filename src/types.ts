@@ -68,6 +68,7 @@ export interface Project {
   format_type?: FormatType
   status: string
   word_goal: number
+  planningPolicy?: import('../shared/planning.ts').PlanningPolicy
   planned_parts?: number | null
   units_per_part?: number | null
   imported: number

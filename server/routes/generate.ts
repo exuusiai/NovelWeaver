@@ -1,3 +1,4 @@
+import { readPolicy } from '../planning-policy.ts'
 import { Router } from 'express'
 import { z } from 'zod'
 import { generate, generateStream } from '../ai.ts'
@@ -5,7 +6,9 @@ import { asyncRoute, disconnectSignal, requireProject } from './helpers.ts'
 import { taskInputSchema } from '../tasks/contracts.ts'
 import { previewTaskContext } from '../tasks/service.ts'
 
-const generateRequestSchema = taskInputSchema
+const generateRequestSchema = taskInputSchema.transform(body => body.task === 'outline' ? {
+  ...body, prompt: `按项目篇幅、卷章数量、伏笔密度与阶段规划全书：${JSON.stringify(readPolicy(body.projectId))}\n${body.prompt}`,
+} : body)
 
 export const generateRouter = Router()
 

@@ -5,7 +5,7 @@ import { z } from 'zod'
 import { db, sql } from '../db.ts'
 import { chapterContentFingerprint, chunkText, extractText, isEffectivelyEmptyChapter, splitChaptersDetailed, summarize } from '../importer.ts'
 import { getModelStatus } from '../ai.ts'
-import { analysisQuality, analyzeProjectData, createAnalysisJob, startAnalysisJob, updateAnalysisJob } from './analysis-service.ts'
+import { analysisQuality, analyzeProjectData, createAnalysisJob, startAnalysisJob, updateAnalysisJob, pumpAnalysis } from './analysis-service.ts'
 import { asyncRoute, contentHash, analysisModelRequired, bindChapterToVolume, decodeRow, deduplicateImportedChapters, removeChapterWithMemory, requireProject } from './helpers.ts'
 
 export const ingestRouter = Router()
@@ -178,15 +178,9 @@ ingestRouter.post('/api/projects/:projectId/analyze', asyncRoute(async (req, res
   res.json({ status: 'completed', ...result, model: getModelStatus() })
 }))
 
-function ensureAnalysisIdle(projectId: string) {
-  const active = sql.get<Record<string, unknown>>("SELECT * FROM analysis_jobs WHERE project_id = ? AND status IN ('queued','running','paused') ORDER BY created_at DESC LIMIT 1", projectId)
-  if (active) throw Object.assign(new Error('已有分析任务，请在分析中心查看或继续。'), { status: 409 })
-}
-
 ingestRouter.post('/api/projects/:projectId/analysis/jobs', (req, res) => {
   const projectId = String(req.params.projectId); requireProject(projectId)
   if (!getModelStatus().configured) throw analysisModelRequired()
-  ensureAnalysisIdle(projectId)
   const replaceCandidates = Boolean(req.body?.replaceCandidates)
   const jobId = createAnalysisJob(projectId, { replaceCandidates })
   startAnalysisJob(jobId)
@@ -209,6 +203,7 @@ ingestRouter.post('/api/analysis/jobs/:jobId/pause', (req, res) => {
   if (!job) return res.status(404).json({ error: '分析任务不存在。' })
   if (!['queued', 'running'].includes(String(job.status))) return res.status(409).json({ error: '当前任务状态不能暂停。' })
   updateAnalysisJob(req.params.jobId, { status: 'paused', stage: 'paused', message: '将在当前批次结束后暂停' })
+  pumpAnalysis(String(job.project_id))
   res.json(decodeRow(sql.get<Record<string, unknown>>('SELECT * FROM analysis_jobs WHERE id = ?', req.params.jobId)!))
 })
 
@@ -217,7 +212,7 @@ ingestRouter.post('/api/analysis/jobs/:jobId/resume', (req, res) => {
   if (!job) return res.status(404).json({ error: '分析任务不存在。' })
   if (job.status !== 'paused') return res.status(409).json({ error: '只有暂停中的任务可以继续。' })
   if (!getModelStatus().configured) throw analysisModelRequired()
-  updateAnalysisJob(req.params.jobId, { status: 'running', stage: 'extracting', message: '正在继续分析' })
+  updateAnalysisJob(req.params.jobId, { status: 'queued', stage: 'queued', message: '等待继续分析' })
   startAnalysisJob(req.params.jobId)
   res.json(decodeRow(sql.get<Record<string, unknown>>('SELECT * FROM analysis_jobs WHERE id = ?', req.params.jobId)!))
 })
@@ -227,7 +222,6 @@ ingestRouter.post('/api/analysis/jobs/:jobId/retry', (req, res) => {
   if (!previous) return res.status(404).json({ error: '分析任务不存在。' })
   if (!getModelStatus().configured) throw analysisModelRequired()
   if (!['failed', 'partial'].includes(String(previous.status))) return res.status(409).json({ error: '此任务当前不能重试。' })
-  ensureAnalysisIdle(String(previous.project_id))
   const decoded = decodeRow(previous); const result = decoded.result as { failures?: Array<{ chapterIds: string[] }>; changedChapterIds?: string[] } | undefined
   const failedIds = [...new Set([...(result?.failures || []).flatMap((failure) => failure.chapterIds), ...(result?.changedChapterIds ?? [])])]
   if (!failedIds.length && previous.status !== 'failed') return res.status(409).json({ error: '这个任务没有可重试的失败章节。' })
@@ -245,7 +239,6 @@ ingestRouter.get('/api/projects/:projectId/analysis/quality', (req, res) => {
 ingestRouter.post('/api/projects/:projectId/analysis/second-pass', (req, res) => {
   const projectId = String(req.params.projectId); requireProject(projectId)
   if (!getModelStatus().configured) throw analysisModelRequired()
-  ensureAnalysisIdle(projectId)
   const jobId = createAnalysisJob(projectId, { stage: 'second-pass', message: '等待独立复核' })
   startAnalysisJob(jobId)
   res.status(202).json(decodeRow(sql.get<Record<string, unknown>>('SELECT * FROM analysis_jobs WHERE id = ?', jobId)!))

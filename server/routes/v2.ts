@@ -1,3 +1,5 @@
+import { readPolicy } from '../planning-policy.ts'
+import { ledgerKeys } from '../../shared/planning.ts'
 import { isTransient } from '../../shared/transient.ts'
 import { chatCompletionStream, fastJsonCompletion } from '../ai.ts'
 import { readerSchema } from '../super-agent/reader-schema.ts'
@@ -14,7 +16,6 @@ import { db, sql } from '../db.ts'
 import { getFormatProfile, listFormatProfiles } from '../formats.ts'
 import {
   coarseToFineRoute,
-  FORESHADOWING_STAGES,
   scanForeshadowingHealth,
 } from '../memory-graph.ts'
 import { attachReaderSnapshot, commitSceneResult, runSuperAgentSceneStream } from '../super-agent/writer-reader.ts'
@@ -297,7 +298,7 @@ v2Router.delete('/api/beats/:beatId', wrap((req, res) => {
   res.json({ ok: true })
 }))
 
-// 8-stage Foreshadowing Ledger + Health Alerts
+// Project Foreshadowing Ledger + Health Alerts
 v2Router.get('/api/projects/:projectId/foreshadowing-v2', wrap((req, res) => {
   const rows = sql.all(
     `SELECT f.*, COALESCE(m.stage, 'idea') stage, COALESCE(m.author_truth, '') author_truth,
@@ -313,13 +314,13 @@ v2Router.get('/api/projects/:projectId/foreshadowing-v2', wrap((req, res) => {
   )
   const maxPos = sql.get<{ m: number }>('SELECT COALESCE(MAX(position), 0) m FROM chapters WHERE project_id = ?', req.params.projectId)?.m ?? 0
   const alerts = scanForeshadowingHealth(String(req.params.projectId), maxPos)
-  res.json({ items: rows, alerts, stages: FORESHADOWING_STAGES })
+  res.json({ items: rows, alerts, stages: readPolicy(String(req.params.projectId)).foreshadowingStages })
 }))
 
 v2Router.patch('/api/foreshadowing/:id/meta', wrap((req, res) => {
   const body = z.object({
     title: z.string().trim().min(1).optional(),
-    stage: z.enum(['idea', 'scheduled', 'planted', 'noticed', 'reinforced', 'partial_reveal', 'paid_off', 'retro_verified']).optional(),
+    stage: z.string().trim().min(1).max(60).optional(),
     authorTruth: z.string().optional(),
     targetReaderEffect: z.string().optional(),
     actualReaderSalience: z.enum(['none', 'low', 'medium', 'high', 'spoiled']).optional(),
@@ -327,7 +328,11 @@ v2Router.patch('/api/foreshadowing/:id/meta', wrap((req, res) => {
     payoffPrerequisites: z.array(z.string()).optional(),
   }).parse(req.body)
 
-  if (!sql.get('SELECT id FROM foreshadowing WHERE id=?', req.params.id)) return res.status(404).json({ error: '伏笔已不存在。' })
+  const clue = sql.get<{ project_id: string }>('SELECT project_id FROM foreshadowing WHERE id=?', req.params.id)
+  if (!clue) return res.status(404).json({ error: '伏笔已不存在。' })
+  const policy = readPolicy(clue.project_id)
+  const keys = ledgerKeys(policy)
+  if (body.stage && !keys.includes(body.stage)) return res.status(400).json({ error: '请使用当前规划规则中的伏笔阶段。' })
   const existing = sql.get<Record<string, unknown>>('SELECT * FROM foreshadowing_meta WHERE foreshadowing_id = ?', req.params.id)
   const stamp = sql.now()
   sql.run(
@@ -353,8 +358,8 @@ v2Router.patch('/api/foreshadowing/:id/meta', wrap((req, res) => {
   )
   if (body.title) sql.run('UPDATE foreshadowing SET title=? WHERE id=?', body.title, req.params.id)
   if (body.stage) {
-    const resolved = ['paid_off', 'retro_verified'].includes(body.stage)
-    sql.run('UPDATE foreshadowing SET status=? WHERE id=?', resolved ? 'resolved' : body.stage === 'idea' ? 'open' : 'developing', req.params.id)
+    const resolved = body.stage === keys.at(-1) || (policy.foreshadowingPreset === 'mystery' && body.stage === 'paid_off')
+    sql.run('UPDATE foreshadowing SET status=? WHERE id=?', resolved ? 'resolved' : body.stage === keys[0] ? 'open' : 'developing', req.params.id)
   }
   res.json({ ok: true })
 }))

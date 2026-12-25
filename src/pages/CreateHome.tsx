@@ -1,3 +1,5 @@
+import { PlanningFields } from '../components/PlanningRules'
+import { planningPolicy } from '../../shared/planning'
 import { useEffect, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { ArrowUpRight, Feather, Loader2, Paperclip, Plus, Sparkles, Trash2, X } from 'lucide-react'
@@ -19,12 +21,10 @@ export default function CreateHome() {
   const [params, setParams] = useSearchParams()
   const [selection, setSelection] = useState<LongFormat>(() => longFormat(params.get('new')))
   const mode = modes[selection]
-  const [part, unit] = structureUnits[selection]
   const dialog = useRef<HTMLDialogElement>(null)
   const [title, setTitle] = useState('')
-  const [goal, setGoal] = useState('100000')
-  const [parts, setParts] = useState('3')
-  const [units, setUnits] = useState('10')
+  const [policy, setPolicy] = useState(() => planningPolicy(100000))
+  const { wordGoal: goal, plannedVolumes: parts, plannedChaptersPerVolume: units } = policy
   const [tags, setTags] = useState<string[]>([])
   const [prompt, setPrompt] = useState('')
   const [file, setFile] = useState<File>()
@@ -79,7 +79,7 @@ export default function CreateHome() {
       const data = {
         name: title.trim() || Array.from(idea.split(/[。！？\n]/)[0]).slice(0, 20).join('') || file?.name.replace(/\.[^.]+$/, '') || `新作 · ${mode.label}`,
         genre: tags.join(' · '), premise: idea, formatType: selection, wordGoal: Number(goal),
-        plannedParts: Number(parts), unitsPerPart: Number(units),
+        planningPolicy: policy,
       }
       const project = await post<Project>('/api/projects', data)
       if (project.format_type !== selection) throw new Error('项目体裁与选择不一致，已停止生成。请刷新后检查项目。')
@@ -150,17 +150,7 @@ export default function CreateHome() {
             })}
           </div>
           <label>作品书名<input autoFocus className="input" placeholder="可选，留空由 AI 起名" value={title} maxLength={100} onChange={e => setTitle(e.target.value)} /></label>
-          <div className="word-settings">
-            <label htmlFor="word-goal">目标总字数</label>
-            <div>{[10, 30, 50, 100].map(n => <button type="button" key={n} aria-pressed={+goal === n * 10000}
-              onClick={() => setGoal(String(n * 10000))}>{n}万</button>)}
-              <input className="input" id="word-goal" type="number" min={1} max={100000000} required placeholder="自定义" value={goal} onChange={e => setGoal(e.target.value)} />
-            </div>
-          </div>
-          <div className="structure-fields">
-            <label>预计{part}数<input className="input" type="number" min={1} max={maxParts} required value={parts} onChange={e => setParts(e.target.value)} /></label>
-            <label>每{part}预计{unit}数<input className="input" type="number" min={1} max={maxUnits} required value={units} onChange={e => setUnits(e.target.value)} /></label>
-          </div>
+          <PlanningFields value={policy} onChange={setPolicy} format={selection} creating />
           <div><label htmlFor="idea">一句话核心灵感</label>
             <div className={`prompt-sheet ${dragging ? 'is-dragging' : ''}`}
               onDragOver={event => { event.preventDefault(); setDragging(true) }}
@@ -193,7 +183,7 @@ export default function CreateHome() {
           <Button type="submit" value="blank" variant="ghost" disabled={!!phase}>直接进入空白工作台</Button>
         </footer>
       </form>
-      <LiveBlueprint format={selection} title={title} words={Math.min(100000000, Math.max(1, Math.floor(+goal)))}
+      <LiveBlueprint format={selection} title={title} target={policy.targetWordsPerChapter} words={Math.min(100000000, Math.max(1, Math.floor(+goal)))}
         parts={Math.min(maxParts, Math.max(1, Math.floor(+parts)))} units={Math.min(maxUnits, Math.max(1, Math.floor(+units)))} />
       {docking && <div className="docking-book"><ProjectSpine project={docking} /></div>}
     </dialog>

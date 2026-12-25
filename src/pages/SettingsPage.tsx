@@ -1,3 +1,4 @@
+import { PlanningRules } from '../components/PlanningRules'
 import { useEffect, useRef, useState } from 'react'
 import { AlertTriangle, Check, CheckCircle2, CloudCog, Database, Download, Upload, Eye, EyeOff, KeyRound, Loader2, RefreshCw, Save, Server, ShieldCheck, Sparkles, Trash2 } from 'lucide-react'
 import { userMessage, api, download, patch, post, remove, reportError } from '../api'
@@ -25,7 +26,7 @@ export function SettingsPage() {
   const { projectId, reloadProjects } = useProject()
   const [project, setProject] = useState<Project | null>(null)
   const [model, setModel] = useState<ModelStatus | null>(null)
-  const [projectForm, setProjectForm] = useState({ name: '', genre: '', premise: '', wordGoal: 100000, status: 'active' as 'active' | 'completed' })
+  const [projectForm, setProjectForm] = useState({ name: '', genre: '', premise: '', status: 'active' as 'active' | 'completed' })
   const [modelForm, setModelForm] = useState({ baseUrl: '', model: '', apiKey: '', embeddingModel: '' })
   const [provider, setProvider] = useState<keyof typeof providers | 'custom'>('custom')
   const [notice, setNotice] = useState<Notice | null>(null)
@@ -47,7 +48,7 @@ export function SettingsPage() {
     const [projectRow, modelRow] = await Promise.all([api<Project>(`/api/projects/${projectId}`), api<ModelStatus>('/api/model')])
     setProject(projectRow)
     setModel(modelRow)
-    setProjectForm({ name: projectRow.name, genre: projectRow.genre, premise: projectRow.premise, wordGoal: projectRow.word_goal, status: projectRow.status === 'completed' ? 'completed' : 'active' })
+    setProjectForm({ name: projectRow.name, genre: projectRow.genre, premise: projectRow.premise, status: projectRow.status === 'completed' ? 'completed' : 'active' })
     setEmbeddingAuto(modelRow.embedding?.auto ?? true)
     setModelForm((form) => ({ ...form, baseUrl: modelRow.baseUrl, model: modelRow.model, embeddingModel: modelRow.embedding?.model || '' }))
     setProvider(detectProvider(modelRow.baseUrl, modelRow.model))
@@ -173,9 +174,10 @@ export function SettingsPage() {
   return <div className="settings-page">
     {notice && <div className={`saved-toast ${notice.tone}`}><Check size={15} /> <span>{notice.message}</span></div>}
 
+    <PlanningRules />
     <section className="surface settings-section">
-      <header><div><Database size={19} /><div><h2>项目基线</h2><p>这些信息会进入每次上下文组装</p></div></div><Button onClick={saveProject} disabled={!project || !projectForm.name.trim() || !Number.isInteger(projectForm.wordGoal) || projectForm.wordGoal <= 0}><Save size={15} /> 保存</Button></header>
-      <div className="settings-form two-col"><Field label="项目名称"><Input value={projectForm.name} onChange={(event) => setProjectForm({ ...projectForm, name: event.target.value })} /></Field><Field label="题材"><Input value={projectForm.genre} onChange={(event) => setProjectForm({ ...projectForm, genre: event.target.value })} /></Field><Field label="目标字数"><Input type="number" value={projectForm.wordGoal} onChange={(event) => setProjectForm({ ...projectForm, wordGoal: Number(event.target.value) })} /></Field><label className={`completion-toggle ${projectForm.status === 'completed' ? 'active' : ''}`}><input type="checkbox" checked={projectForm.status === 'completed'} onChange={(event) => setProjectForm({ ...projectForm, status: event.target.checked ? 'completed' : 'active' })} /><CheckCircle2 size={18} /><span><strong>项目已完结</strong><small>标记作品正文已经完成；仍可继续编辑和分析。</small></span></label><Field label="核心命题"><Textarea rows={4} value={projectForm.premise} onChange={(event) => setProjectForm({ ...projectForm, premise: event.target.value })} /></Field></div>
+      <header><div><Database size={19} /><div><h2>项目基线</h2><p>这些信息会进入每次上下文组装</p></div></div><Button onClick={saveProject} disabled={!project || !projectForm.name.trim()}><Save size={15} /> 保存</Button></header>
+      <div className="settings-form two-col"><Field label="项目名称"><Input value={projectForm.name} onChange={(event) => setProjectForm({ ...projectForm, name: event.target.value })} /></Field><Field label="题材"><Input value={projectForm.genre} onChange={(event) => setProjectForm({ ...projectForm, genre: event.target.value })} /></Field><label className={`completion-toggle ${projectForm.status === 'completed' ? 'active' : ''}`}><input type="checkbox" checked={projectForm.status === 'completed'} onChange={(event) => setProjectForm({ ...projectForm, status: event.target.checked ? 'completed' : 'active' })} /><CheckCircle2 size={18} /><span><strong>项目已完结</strong><small>标记作品正文已经完成；仍可继续编辑和分析。</small></span></label><Field label="核心命题"><Textarea rows={4} value={projectForm.premise} onChange={(event) => setProjectForm({ ...projectForm, premise: event.target.value })} /></Field></div>
     </section>
 
     <section className="surface settings-section">

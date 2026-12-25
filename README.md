@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/Express-5-000000" alt="Express 5" />
   <img src="https://img.shields.io/badge/SQLite-FTS5%20%2B%20HippoRAG%20PPR-003b57" alt="SQLite FTS5 + HippoRAG PPR" />
   <img src="https://img.shields.io/badge/TypeScript-strict-3178c6" alt="TypeScript" />
-  <img src="https://img.shields.io/badge/tests-264%20passed-2ea44f" alt="tests" />
+  <img src="https://img.shields.io/badge/tests-268%20passed-2ea44f" alt="tests" />
   <img src="https://img.shields.io/badge/CI-GitHub%20Actions-2088ff" alt="ci" />
   <img src="https://img.shields.io/badge/%E8%AF%84%E6%B5%8B-%E5%9F%BA%E7%BA%BF%2B%E5%9B%9E%E5%BD%92%E9%97%A8-8b5cf6" alt="eval" />
 </p>
@@ -62,6 +62,21 @@
 - **L2 故事线与 8 阶段伏笔台账**：覆盖 `idea → scheduled → planted → noticed → reinforced → partial_reveal → paid_off → retro_verified`，后台巡检自动预警遗忘伏笔与孤儿伏笔。
 - **L3 读者快照、H-MEM 粗到细金字塔 & 内存 HippoRAG PPR**：在已有 SQLite 实体/关系/事件/段落表之上维护轻量内存稀疏图，10 轮 Personalized PageRank `< 5ms` 实现跨数百章多跳暗线联想召回。
 - **质量回归门**：74 条检索金标准 + 29 条提取 GT + 审查金丝雀 + 20 项 Harness 场景 + 30 项任务适配场景 + 2pp 指标回归门。
+
+---
+
+## 🗺️ 系统架构与核心工作流矢量图
+
+> 完整交互版蓝图见 [docs/diagrams/blueprints.html](docs/diagrams/blueprints.html)
+
+### 1. 重构后的用户使用模式图（体裁先行 · 一键生成与微调）
+![用户使用模式图](docs/diagrams/01-user-journey-mode.svg)
+
+### 2. Super Agent + 百万字级四层记忆 Harness 架构图
+![Harness 分层系统架构图](docs/diagrams/02-harness-architecture.svg)
+
+### 3. Writer–Reader 双视角执行工作流图
+![Agent 双视角执行工作流图](docs/diagrams/03-agent-workflow.svg)
 
 ---
 
@@ -123,7 +138,7 @@ Express 5（按域拆分路由 + v2 Super Agent / 剧本 / 游戏文案 / 一键
   └── L3 盲测读者认知快照与 H-MEM 分层摘要（reader_snapshots · memory_summaries）
 ```
 
-详细模块职责与数据表设计见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+详细模块职责与数据表设计见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，百万字篇幅预算与可配置伏笔规划流程见 [docs/planning-policy.md](docs/planning-policy.md)。
 
 ---
 

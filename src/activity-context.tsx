@@ -21,7 +21,8 @@ export function activityReducer(state: State, action: Action): State {
   if (action.type === 'start') {
     const path = action.location.pathname
     const running = [...(routes[path]?.running ?? []), action.controller]
-    routes[path] = { location: action.location, running, unread: false, paused: false }
+    routes[path] = { location: action.location, running,
+      unread: state.current !== path && Boolean(routes[path]?.unread), paused: false }
   } else {
     const entry = routes[action.path]
     if (!entry?.running.includes(action.controller)) return state
@@ -96,8 +97,11 @@ export function useActivity() {
 }
 
 // Durable server jobs already have their own polling and pause protocol.
-export function useJobActivity(active: boolean) {
-  const location = useLocation()
+export function useJobActivity(active: boolean, domain?: string) {
+  const source = useLocation()
+  // Imports and graph actions also belong to the analysis center. Mount its
+  // own polling view with a clean URL, independent of the initiating page.
+  const location = domain ? { ...source, pathname: domain, search: '', hash: '', state: null } : source
   const { dispatch } = useActivities()
   useLayoutEffect(() => {
     if (!active) return

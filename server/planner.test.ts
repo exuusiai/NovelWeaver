@@ -1,3 +1,4 @@
+import { planningPolicy } from '../shared/planning.ts'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('./ai.ts', () => ({ structuredCompletion: vi.fn() }))
@@ -83,11 +84,12 @@ it('falls back to batches after truncation and retries a short batch without los
   completion.mockReset()
     .mockResolvedValueOnce(JSON.stringify({ volumes: [{ title: '信件', summary: '拆开信封', chapterCount: 23 }] }))
     .mockRejectedValueOnce(Object.assign(new Error('输出截断'), { code: 'MODEL_OUTPUT_TRUNCATED' }))
-    .mockResolvedValueOnce(batch(1, 20))
-    .mockResolvedValueOnce(batch(21, 1))
-    .mockResolvedValueOnce(batch(21, 3))
+    .mockResolvedValueOnce(batch(1, 8))
+    .mockResolvedValueOnce(batch(9, 1))
+    .mockResolvedValueOnce(batch(9, 8))
+    .mockResolvedValueOnce(batch(17, 7))
   const plan = await decomposeOutline({ projectName: '信', premise: '', outline: '共 23 章', lines: ['来信'] })
-  expect(completion.mock.calls[3][1]).toContain('第 21 至第 23 章')
+  expect(completion.mock.calls[3][1]).toContain('第 9 至第 16 章')
   expect(plan.volumes[0].chapters.map(c => c.title)).toEqual(Array.from({ length: 23 }, (_, i) => '封信' + (i + 1)))
 })
 
@@ -169,4 +171,26 @@ describe('countdown outline regression', () => {
     await expect(splitBook(input)).rejects.toThrow('遗漏大纲中的分卷：第四卷：合法的真相')
     expect(completion).toHaveBeenCalledTimes(2)
   })
+})
+
+it('plans the million-character budget in focused, consecutive batches with exact per-project constraints', async () => {
+  const policy = planningPolicy(1000000, { foreshadowingPreset: 'custom', foreshadowingStages: ['旧梦', '真相'], foreshadowingDensity: 'high' })
+  expect(policy).toMatchObject({ plannedVolumes: 7, plannedChaptersPerVolume: 48, targetWordsPerChapter: 3000 })
+  const ranges: number[] = []
+  completion.mockReset().mockImplementation(async (_, prompt) => {
+    expect(JSON.parse(prompt.split('\n')[0]).planningPolicy).toEqual(policy)
+    if (prompt.includes('将全书总大纲')) return JSON.stringify({ volumes: Array.from({ length: 7 }, (_, i) =>
+      ({ title: '第' + (i + 1) + '卷', summary: '寻找同伴', chapterCount: 10 })) })
+    const [, first, last] = prompt.match(/本卷第 (\d+) 至第 (\d+) 章/)!
+    const length = Number(last) - Number(first) + 1
+    ranges.push(length)
+    return JSON.stringify({ chapters: Array.from({ length }, (_, i) =>
+      ({ title: '来信' + (Number(first) + i), targetWords: 500, scenes: ['收到信件'] })) })
+  })
+  const plan = await decomposeOutline({ projectName: '长篇', premise: '', outline: '远行', planningPolicy: policy })
+  expect(ranges).toHaveLength(28)
+  expect(Math.max(...ranges)).toBe(15)
+  for (const volume of plan.volumes)
+    expect(volume.chapters.map(c => c.title)).toEqual(Array.from({ length: 48 }, (_, i) => '来信' + (i + 1)))
+  expect(plan.volumes.flatMap(v => v.chapters).reduce((sum, ch) => sum + ch.targetWords, 0)).toBe(1008000)
 })

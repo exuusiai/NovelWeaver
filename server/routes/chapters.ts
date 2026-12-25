@@ -1,3 +1,4 @@
+import { readPolicy } from '../planning-policy.ts'
 import { storedFormats } from '../../shared/formats.ts'
 import { createNumberedChapter, type BeatOutline } from '../beat-chapters.ts'
 import { commitSceneResult } from '../super-agent/writer-reader.ts'
@@ -96,7 +97,7 @@ chaptersRouter.post('/api/projects/:projectId/chapters', (req, res) => {
     })()
     return res.status(201).json(sql.get(chapterSelect('WHERE c.id=?'), id))
   }
-  const body = z.object({ title: z.string().min(1), content: z.string().default(''), summary: z.string().default(''), pov: z.string().default(''), targetWords: z.number().int().positive().default(3000), detailedOutline: z.string().optional(), afterChapterId: z.string().nullable().optional() }).parse(req.body)
+  const body = z.object({ title: z.string().min(1), content: z.string().default(''), summary: z.string().default(''), pov: z.string().default(''), targetWords: z.number().int().positive().default(() => readPolicy(req.params.projectId).targetWordsPerChapter), detailedOutline: z.string().optional(), afterChapterId: z.string().nullable().optional() }).parse(req.body)
   const after = body.afterChapterId ? sql.get<{ position: number; project_id: string }>('SELECT position, project_id FROM chapters WHERE id = ?', body.afterChapterId) : undefined
   if (after && after.project_id !== req.params.projectId) return res.status(400).json({ error: '插入位置不属于当前项目。' })
   const position = after ? after.position + 1 : (sql.get<{ max: number }>('SELECT COALESCE(MAX(position), -1) max FROM chapters WHERE project_id = ?', req.params.projectId)?.max ?? -1) + 1

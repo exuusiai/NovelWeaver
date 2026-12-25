@@ -75,7 +75,7 @@ export function OutlineTree({ volumes, chapters, beats, lines, projectId, busy, 
     if (linked[0]) params.set('beatId', linked[0].id)
     return <article className="chapter-leaf" key={chapter.id}>
       <header><h4>{chapter.title}</h4><small>{chapter.word_count.toLocaleString()} 字</small>
-        <Button disabled={disabled} onClick={() => navigate('/write?' + params)}>进入写作台写本章 →</Button>
+        <Button variant="secondary" disabled={disabled} onClick={() => navigate('/write?' + params)}>进入写作台写本章 →</Button>
       </header>
       {editor(chapter)}
       {linked.map(beat => {
@@ -113,7 +113,7 @@ export function OutlineTree({ volumes, chapters, beats, lines, projectId, busy, 
           {editor(volume)}
           <header><span className="level-number">03</span><h3>逐章细纲</h3>
             <Button disabled={disabled} onClick={() => split(volume.id)}>
-              {pending === volume.id ? '正在拆分本卷…' : '✨ 拆分为本章卷逐章细纲'}
+              {pending === volume.id ? '正在拆分本卷…' : '拆分本卷逐章细纲'}
             </Button>
           </header>
           {children.length ? children.map(chapterCard) : <p className="arc-empty">拆分后，逐章细纲和对应节拍会写入本卷。</p>}

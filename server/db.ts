@@ -1,3 +1,4 @@
+import { planningPolicy } from '../shared/planning.ts'
 import Database from 'better-sqlite3'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -18,6 +19,10 @@ CREATE TABLE IF NOT EXISTS projects (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, genre TEXT NOT NULL DEFAULT '', premise TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'active', word_goal INTEGER NOT NULL DEFAULT 100000,
   imported INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS project_planning_policies (
+  project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+  policy TEXT NOT NULL CHECK(json_valid(policy))
 );
 CREATE TABLE IF NOT EXISTS chapters (
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -499,6 +504,15 @@ CREATE INDEX IF NOT EXISTS idx_story_beats_project ON story_beats(project_id, or
 CREATE INDEX IF NOT EXISTS idx_reader_snapshots_project ON reader_snapshots(project_id, chapter_position DESC, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_memory_summaries_project ON memory_summaries(project_id, level, ref_id);
 `)
+
+// Backfill only missing rules. Old projects can have a placeholder 3 × 10
+// blueprint independent of the goal. Leave their actual volumes and prose alone.
+db.transaction(() => {
+  const missing = db.prepare(`SELECT id, word_goal FROM projects WHERE id NOT IN
+    (SELECT project_id FROM project_planning_policies)`).all() as { id: string; word_goal: number }[]
+  const insert = db.prepare('INSERT INTO project_planning_policies(project_id,policy) VALUES (?,?)')
+  for (const row of missing) insert.run(row.id, JSON.stringify(planningPolicy(row.word_goal)))
+})()
 
 export const sql = {
   now,

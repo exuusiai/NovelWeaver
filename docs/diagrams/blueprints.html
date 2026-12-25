@@ -1,0 +1,608 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NovelWeaver V2 · 高精矢量架构图、工作流图与用户使用模式图</title>
+  <style>
+    :root {
+      --canvas: #F7F3EA;
+      --dot: #DDD4C3;
+      --paper: #FFFDF9;
+      --sunken: #EFEAE0;
+      --ink: #12261E;
+      --muted: #51655C;
+      --line: #D8CEBC;
+      --pine: #1B5E43;
+      --pine-deep: #144532;
+      --pine-soft: #E5F1EA;
+      --sage-shadow: #C7DFD0;
+      --wheat-shadow: #E6DAC2;
+      --amber: #B26A1F;
+      --amber-soft: #FBF1DF;
+      --rust: #A24134;
+      --rust-soft: #FBE9E5;
+      --dark-well: #0F1F19;
+      --serif: "Songti SC", "Noto Serif SC", Georgia, serif;
+      --sans: "PingFang SC", "Noto Sans SC", -apple-system, BlinkMacSystemFont, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background-color: var(--canvas);
+      background-image: radial-gradient(var(--dot) 1px, transparent 1px);
+      background-size: 24px 24px;
+      color: var(--ink);
+      font-family: var(--sans);
+      padding-bottom: 64px;
+    }
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      height: 52px;
+      background: rgba(247, 243, 234, 0.9);
+      backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--line);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 28px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 800;
+      font-size: 14px;
+      letter-spacing: 0.02em;
+    }
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 2px;
+      background: var(--pine);
+      box-shadow: 2px 2px 0 var(--sage-shadow);
+    }
+    .pill-nav {
+      display: flex;
+      gap: 4px;
+      background: var(--sunken);
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      padding: 3px 4px;
+    }
+    .pill-nav a {
+      text-decoration: none;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 700;
+      padding: 5px 12px;
+      border-radius: 999px;
+      transition: all 0.15s;
+    }
+    .pill-nav a:hover, .pill-nav a.active {
+      background: var(--ink);
+      color: #FFFDF9;
+    }
+    main {
+      max-width: 1280px;
+      margin: 28px auto 0;
+      padding: 0 24px;
+      display: grid;
+      gap: 32px;
+    }
+    .hero {
+      background: var(--paper);
+      border: 1.5px solid var(--line);
+      border-radius: 16px;
+      padding: 28px 32px;
+      box-shadow: 6px 6px 0 var(--sage-shadow);
+      display: grid;
+      grid-template-columns: 1.4fr 0.6fr;
+      gap: 24px;
+      align-items: center;
+    }
+    .kicker {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: var(--pine);
+      margin-bottom: 8px;
+    }
+    h1 {
+      font-family: var(--serif);
+      font-size: 32px;
+      margin: 0 0 10px;
+      line-height: 1.2;
+      letter-spacing: -0.02em;
+    }
+    .hero p {
+      margin: 0;
+      font-size: 14px;
+      color: var(--muted);
+      line-height: 1.7;
+    }
+    .hero-box {
+      background: var(--ink);
+      color: #F7F3EA;
+      border-radius: 12px;
+      padding: 18px 20px;
+      font-size: 13px;
+      line-height: 1.65;
+      box-shadow: 4px 4px 0 var(--wheat-shadow);
+    }
+    .hero-box strong { color: #86EFAC; display: block; margin-bottom: 6px; font-family: var(--mono); font-size: 11px; letter-spacing: 0.08em; }
+    .deck {
+      background: rgba(255, 253, 249, 0.96);
+      border: 1.5px solid var(--line);
+      border-radius: 20px;
+      box-shadow: 0 12px 36px rgba(18, 38, 30, 0.06);
+      overflow: hidden;
+    }
+    .deck-head {
+      padding: 18px 28px;
+      border-bottom: 1px solid #EAE2D3;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .deck-head h2 {
+      font-family: var(--serif);
+      font-size: 24px;
+      margin: 2px 0 0;
+    }
+    .deck-head p {
+      margin: 0;
+      font-size: 13px;
+      color: var(--muted);
+      max-width: 560px;
+      line-height: 1.55;
+    }
+    .deck-body {
+      padding: 20px 24px 26px;
+      overflow-x: auto;
+    }
+    svg.diagram {
+      display: block;
+      width: 100%;
+      min-width: 1120px;
+      height: auto;
+    }
+    .compare-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+      margin-bottom: 18px;
+    }
+    .callout {
+      border: 1.5px solid var(--line);
+      border-radius: 12px;
+      padding: 14px 16px;
+      font-size: 13px;
+      line-height: 1.6;
+    }
+    .callout.bad { background: var(--rust-soft); border-color: #E3B5AD; }
+    .callout.good { background: var(--pine-soft); border-color: #B4D5C2; }
+    .callout b { display: block; margin-bottom: 4px; font-size: 12px; font-family: var(--mono); letter-spacing: 0.04em; }
+    .callout.bad b { color: var(--rust); }
+    .callout.good b { color: var(--pine-deep); }
+    @media (max-width: 900px) {
+      .hero, .compare-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><i class="brand-dot"></i> NOVELWEAVER V2 · 矢量架构与交互蓝图</div>
+    <nav class="pill-nav">
+      <a href="#user-mode" class="active">01 用户使用模式图</a>
+      <a href="#harness-arch">02 Harness 系统架构图</a>
+      <a href="#agent-flow">03 Agent 双视角工作流图</a>
+    </nav>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div>
+        <div class="kicker">VISUAL CRAFT PREVIEW · 米黄绘图纸 + 深绿墨色质感</div>
+        <h1>三张核心矢量蓝图（供审核）</h1>
+        <p>本页面本身即采用参考方案的<strong>绘图纸点阵底纹 + 暖白硬阴影卡片 + 衬线标题与等宽遥测标签</strong>质感，保留米黄与深绿配色体系。下方包含最关键的<strong>重构后用户使用模式图</strong>、<strong>Harness 分层架构图</strong>与<strong>Agent 双视角工作流图</strong>。</p>
+      </div>
+      <div class="hero-box">
+        <strong>V2 核心产品原则</strong>
+        1. 专注长篇：小说 / 剧本 / 游戏文案<br />
+        2. 体裁先行：首屏选题材，动态生成专属看板<br />
+        3. 傻瓜式一键：每步显眼 AI 一键生成 + 随时可微调<br />
+        4. 默认引擎：DeepSeek-V4.1-Flash (1214)
+      </div>
+    </section>
+
+    <!-- DIAGRAM 1: USER MODE & JOURNEY -->
+    <section class="deck" id="user-mode">
+      <div class="deck-head">
+        <div>
+          <div class="kicker">01 / USER JOURNEY &amp; MODE-DRIVEN UX</div>
+          <h2>重构后的用户使用模式图（体裁先行 · 傻瓜式一键 + 随时微调）</h2>
+        </div>
+        <p>直击旧版“一进来就是冰冷数据看板 + 找不到从哪开始 + 按钮零散”的痛点，改为从创作者直觉出发的 4 步渐进工作流。</p>
+      </div>
+      <div class="deck-body">
+        <div class="compare-grid">
+          <div class="callout bad">
+            <b>OLD UX · 为什么旧版用起来难受？</b>
+            进入产品直接面对冷冰冰的「总览 KPI 看板」，10 个平级导航栏让人迷失；小说/剧本/游戏混用同一套“卷-章”概念；大纲、剧情板、写作台割裂，且缺少显眼的「AI 一键生成 → 微调 → 下一步」主路径。
+          </div>
+          <div class="callout good">
+            <b>NEW V2 UX · 借鉴 LinkLinkStory 并全面超越</b>
+            首屏零门槛选「长篇小说 / 长篇剧本 / 长篇游戏文案」+ 点选风格标签 + 输入一句话灵感（也可留空）→ 点击显眼的<strong>「AI 一键生成世界观与故事线」</strong>→ 每步结果直接卡片化微调 → 按体裁自动切换专属工作台与双视角写作。
+          </div>
+        </div>
+
+        <svg class="diagram" viewBox="0 0 1180 650" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <marker id="arr-pine" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#1B5E43"/></marker>
+            <marker id="arr-ink" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#12261E"/></marker>
+            <marker id="arr-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#B26A1F"/></marker>
+            <filter id="hard-sage" x="0" y="0" width="120%" height="120%">
+              <feDropShadow dx="4" dy="4" stdDeviation="0" flood-color="#C7DFD0" />
+            </filter>
+            <filter id="hard-wheat" x="0" y="0" width="120%" height="120%">
+              <feDropShadow dx="4" dy="4" stdDeviation="0" flood-color="#E6DAC2" />
+            </filter>
+          </defs>
+
+          <!-- Stage 1: Entry Format Selection -->
+          <rect x="20" y="20" width="1140" height="175" rx="14" fill="#EFEAE0" stroke="#D8CEBC" stroke-width="1.5"/>
+          <text x="40" y="46" font-family="monospace" font-size="11" font-weight="800" fill="#1B5E43">STEP 01 · 进入主界面（体裁先行，不再默认冷冰冰总览看板）</text>
+
+          <rect x="40" y="64" width="235" height="112" rx="10" fill="#FFFDF9" stroke="#1B5E43" stroke-width="2" filter="url(#hard-sage)"/>
+          <text x="58" y="90" font-size="15" font-weight="800" fill="#12261E">长篇小说 / 百万字网文</text>
+          <text x="58" y="112" font-size="12" fill="#51655C">结构：分卷 → 章节 → 场景节拍</text>
+          <text x="58" y="132" font-size="12" fill="#51655C">专属：伏笔台账 · 爽点/钩子 · 境界追踪</text>
+          <text x="58" y="156" font-size="11" font-weight="700" fill="#1B5E43">题材标签：玄幻 / 悬疑 / 科幻 / 都市 / 言情</text>
+
+          <rect x="300" y="64" width="235" height="112" rx="10" fill="#FFFDF9" stroke="#D8CEBC" stroke-width="1.5" filter="url(#hard-wheat)"/>
+          <text x="318" y="90" font-size="15" font-weight="800" fill="#12261E">长篇剧本（影视 / 剧集）</text>
+          <text x="318" y="112" font-size="12" fill="#51655C">结构：幕 Act → 序列 → 场次 Scene</text>
+          <text x="318" y="132" font-size="12" fill="#51655C">专属：Fountain 排版 · 视听防独白检查</text>
+          <text x="318" y="156" font-size="11" font-weight="700" fill="#B26A1F">模式：IBSEN 导演-演员潜台词推演</text>
+
+          <rect x="560" y="64" width="235" height="112" rx="10" fill="#FFFDF9" stroke="#D8CEBC" stroke-width="1.5" filter="url(#hard-wheat)"/>
+          <text x="578" y="90" font-size="15" font-weight="800" fill="#12261E">长篇游戏文案（RPG / AVG）</text>
+          <text x="578" y="112" font-size="12" fill="#51655C">结构：主线章 → 任务节点 → 分支对话</text>
+          <text x="578" y="132" font-size="12" fill="#51655C">专属：好感度/状态变量 · 多结局收敛</text>
+          <text x="578" y="156" font-size="11" font-weight="700" fill="#1B5E43">导出：剧情脚本 + 对话树 JSON</text>
+
+          <!-- Unified Prompt Box -->
+          <rect x="822" y="64" width="318" height="112" rx="10" fill="#12261E" stroke="#12261E" stroke-width="1.5"/>
+          <text x="842" y="90" font-size="13" font-weight="800" fill="#86EFAC">傻瓜式灵感输入区（可留空直接生成）</text>
+          <text x="842" y="112" font-size="11.5" fill="#DCEBE1">• 已选标签以胶囊嵌入输入框顶部，随时删改</text>
+          <text x="842" y="132" font-size="11.5" fill="#DCEBE1">• 支持拖入参考文稿 (.txt/.md/.docx) 续写</text>
+          <rect x="842" y="143" width="278" height="24" rx="6" fill="#1B5E43"/>
+          <text x="981" y="159" text-anchor="middle" font-size="12" font-weight="800" fill="#FFFDF9">✨ AI 一键生成世界观与核心故事线 →</text>
+
+          <path d="M981 195 V230" stroke="#1B5E43" stroke-width="2.2" marker-end="url(#arr-pine)"/>
+
+          <!-- Stage 2: Foolproof One-Click + Fine-Tune Pipeline -->
+          <rect x="20" y="232" width="1140" height="168" rx="14" fill="#FFFDF9" stroke="#1B5E43" stroke-width="1.5"/>
+          <text x="40" y="258" font-family="monospace" font-size="11" font-weight="800" fill="#1B5E43">STEP 02 · 傻瓜式一键铺开 + 随时原地微调（每步都带显眼「一键生成」与「微调/换一版」）</text>
+
+          <rect x="40" y="276" width="240" height="106" rx="10" fill="#E5F1EA" stroke="#1B5E43" stroke-width="1.5"/>
+          <text x="56" y="300" font-size="14" font-weight="800" fill="#12261E">① 世界观与核心设定</text>
+          <text x="56" y="320" font-size="11.5" fill="#51655C">AI 一键生成世界规则、势力、地点</text>
+          <text x="56" y="338" font-size="11.5" fill="#51655C">用户直接改卡片或点「换一版」</text>
+          <rect x="56" y="350" width="136" height="22" rx="5" fill="#1B5E43"/>
+          <text x="124" y="365" text-anchor="middle" font-size="11" font-weight="700" fill="#FFFDF9">✨ 一键生成设定</text>
+
+          <path d="M280 329 H318" stroke="#1B5E43" stroke-width="2" marker-end="url(#arr-pine)"/>
+
+          <rect x="320" y="276" width="250" height="106" rx="10" fill="#E5F1EA" stroke="#1B5E43" stroke-width="1.5"/>
+          <text x="336" y="300" font-size="14" font-weight="800" fill="#12261E">② 核心故事线画布（主轴）</text>
+          <text x="336" y="320" font-size="11.5" fill="#51655C">多轨泳道：主线 / 暗线 / 感情 / 伏笔</text>
+          <text x="336" y="338" font-size="11.5" fill="#51655C">自动标出每场「可写」与「保密约束」</text>
+          <rect x="336" y="350" width="156" height="22" rx="5" fill="#1B5E43"/>
+          <text x="414" y="365" text-anchor="middle" font-size="11" font-weight="700" fill="#FFFDF9">✨ 一键生成故事线与大纲</text>
+
+          <path d="M570 329 H608" stroke="#1B5E43" stroke-width="2" marker-end="url(#arr-pine)"/>
+
+          <rect x="610" y="276" width="245" height="106" rx="10" fill="#E5F1EA" stroke="#1B5E43" stroke-width="1.5"/>
+          <text x="626" y="300" font-size="14" font-weight="800" fill="#12261E">③ 角色卡与 8 阶段伏笔</text>
+          <text x="626" y="320" font-size="11.5" fill="#51655C">一键补全人物关系与秘密边界</text>
+          <text x="626" y="338" font-size="11.5" fill="#51655C">安排伏笔的埋设、强化与回收章</text>
+          <rect x="626" y="350" width="146" height="22" rx="5" fill="#1B5E43"/>
+          <text x="699" y="365" text-anchor="middle" font-size="11" font-weight="700" fill="#FFFDF9">✨ 一键拆解逐章细纲</text>
+
+          <path d="M855 329 H893" stroke="#1B5E43" stroke-width="2" marker-end="url(#arr-pine)"/>
+
+          <rect x="895" y="276" width="245" height="106" rx="10" fill="#FBF1DF" stroke="#B26A1F" stroke-width="1.5"/>
+          <text x="911" y="300" font-size="14" font-weight="800" fill="#12261E">④ 一键进入沉浸写作</text>
+          <text x="911" y="320" font-size="11.5" fill="#51655C">点击任意故事线节拍直达编辑器</text>
+          <text x="911" y="338" font-size="11.5" fill="#51655C">右侧 Super Agent 流式成稿 + 盲测</text>
+          <rect x="911" y="350" width="160" height="22" rx="5" fill="#B26A1F"/>
+          <text x="991" y="365" text-anchor="middle" font-size="11" font-weight="700" fill="#FFFDF9">⚡ 一键双视角写这一场</text>
+
+          <path d="M590 400 V438" stroke="#12261E" stroke-width="2" marker-end="url(#arr-ink)"/>
+
+          <!-- Stage 3: Adaptive Workspace by Format -->
+          <rect x="20" y="440" width="1140" height="190" rx="14" fill="#0F1F19" stroke="#233B31" stroke-width="1.5"/>
+          <text x="40" y="468" font-family="monospace" font-size="11" font-weight="800" fill="#86EFAC">STEP 03 · 按所选体裁动态切换的专属工作台（导航栏、编辑器、检查规则、导出格式全自动适配）</text>
+
+          <rect x="40" y="486" width="340" height="122" rx="10" fill="#172D25" stroke="#2D5244" stroke-width="1.2"/>
+          <text x="58" y="512" font-size="14" font-weight="800" fill="#FFFDF9">小说/网文工作台</text>
+          <text x="58" y="534" font-size="11.5" fill="#C7DFD0">• 导航：故事线 · 卷章写作 · 世界百科 · 关系图 · 伏笔台账</text>
+          <text x="58" y="554" font-size="11.5" fill="#C7DFD0">• 编辑器：沉浸纸感正文 + 一行摘要微调 + 段落局部改稿</text>
+          <text x="58" y="574" font-size="11.5" fill="#C7DFD0">• 质检：角色知情防开天眼 + 盲测读者悬念与困惑度打分</text>
+          <text x="58" y="594" font-size="11.5" fill="#86EFAC">• 导出：DOCX / EPUB / Markdown / TXT</text>
+
+          <rect x="420" y="486" width="340" height="122" rx="10" fill="#172D25" stroke="#2D5244" stroke-width="1.2"/>
+          <text x="438" y="512" font-size="14" font-weight="800" fill="#FFFDF9">剧本工作台</text>
+          <text x="438" y="534" font-size="11.5" fill="#C7DFD0">• 导航：分幕节拍 · 场次剧本 · 角色表 · 场景表 · 冲突审查</text>
+          <text x="438" y="554" font-size="11.5" fill="#C7DFD0">• 编辑器：标准 Fountain 场次/动作/居中对白排版</text>
+          <text x="438" y="574" font-size="11.5" fill="#C7DFD0">• 质检：拦截不可拍摄心理独白 + 戏剧反讽张力检查</text>
+          <text x="438" y="594" font-size="11.5" fill="#FDE68A">• 导出：标准剧本 Fountain / 分场表 / Markdown</text>
+
+          <rect x="800" y="486" width="340" height="122" rx="10" fill="#172D25" stroke="#2D5244" stroke-width="1.2"/>
+          <text x="818" y="512" font-size="14" font-weight="800" fill="#FFFDF9">游戏文案工作台</text>
+          <text x="818" y="534" font-size="11.5" fill="#C7DFD0">• 导航：主支线任务网 · 剧情节点 · 阵营与道具 · 变量与结局</text>
+          <text x="818" y="554" font-size="11.5" fill="#C7DFD0">• 编辑器：分支选项 + 条件变量 (Flag/好感) + 台词脚本</text>
+          <text x="818" y="574" font-size="11.5" fill="#C7DFD0">• 质检：分支死路检测 + 世界观设定跨支线一致性检查</text>
+          <text x="818" y="594" font-size="11.5" fill="#86EFAC">• 导出：结构化对话树 JSON / 剧情文档</text>
+        </svg>
+      </div>
+    </section>
+
+    <!-- DIAGRAM 2: HARNESS ARCHITECTURE -->
+    <section class="deck" id="harness-arch">
+      <div class="deck-head">
+        <div>
+          <div class="kicker">02 / SUPER AGENT + MILLION-WORD HARNESS ARCHITECTURE</div>
+          <h2>NovelWeaver V2 Harness 分层系统架构图</h2>
+        </div>
+        <p>双层 Super Agent 架构提速 + 物理信息隔离墙 + 四层百万字级记忆引擎（SQLite FTS5 + Zep 双时序 + 内存 HippoRAG PPR + H-MEM 粗到细）。</p>
+      </div>
+      <div class="deck-body">
+        <svg class="diagram" viewBox="0 0 1180 680" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <marker id="a2-pine" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#1B5E43"/></marker>
+            <marker id="a2-rust" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#A24134"/></marker>
+            <marker id="a2-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#B26A1F"/></marker>
+          </defs>
+
+          <!-- Layer 0: Presentation -->
+          <rect x="20" y="18" width="1140" height="96" rx="12" fill="#FFFDF9" stroke="#D8CEBC" stroke-width="1.5"/>
+          <text x="38" y="42" font-family="monospace" font-size="11" font-weight="800" fill="#1B5E43">PRESENTATION · 体裁自适应工作台 (React 19 + Vite · 米黄绘图纸与深绿墨色系统)</text>
+          <rect x="38" y="56" width="248" height="44" rx="8" fill="#E5F1EA" stroke="#1B5E43" stroke-width="1.2"/>
+          <text x="162" y="83" text-anchor="middle" font-size="12.5" font-weight="700" fill="#12261E">体裁首屏入口 + 傻瓜式一键生成器</text>
+          <rect x="308" y="56" width="265" height="44" rx="8" fill="#E5F1EA" stroke="#1B5E43" stroke-width="1.2"/>
+          <text x="440" y="83" text-anchor="middle" font-size="12.5" font-weight="700" fill="#12261E">故事线多轨画布 &amp; 8 阶段伏笔台账</text>
+          <rect x="595" y="56" width="265" height="44" rx="8" fill="#FBF1DF" stroke="#B26A1F" stroke-width="1.2"/>
+          <text x="727" y="83" text-anchor="middle" font-size="12.5" font-weight="700" fill="#12261E">自适应编辑器 (正文/Fountain/对话树)</text>
+          <rect x="882" y="56" width="260" height="44" rx="8" fill="#12261E"/>
+          <text x="1012" y="83" text-anchor="middle" font-size="12.5" font-weight="700" fill="#86EFAC">Super Agent 统一副驾 (真流式 SSE)</text>
+
+          <path d="M590 114 V142" stroke="#1B5E43" stroke-width="2" marker-end="url(#a2-pine)"/>
+
+          <!-- Layer 1: Super Agent Orchestrator -->
+          <rect x="20" y="144" width="1140" height="102" rx="12" fill="#12261E" stroke="#1B5E43" stroke-width="1.8"/>
+          <text x="38" y="170" font-family="monospace" font-size="11" font-weight="800" fill="#86EFAC">LAYER 1 · SUPER AGENT 导演与调度层（默认 DeepSeek-V4.1-Flash 1214 · 低延迟总控）</text>
+          <rect x="38" y="186" width="250" height="44" rx="8" fill="#1A352A" stroke="#2D5A47"/>
+          <text x="163" y="213" text-anchor="middle" font-size="12" font-weight="700" fill="#FFFDF9">体裁路由 &amp; FormatProfile 装配</text>
+          <rect x="308" y="186" width="265" height="44" rx="8" fill="#1A352A" stroke="#2D5A47"/>
+          <text x="440" y="213" text-anchor="middle" font-size="12" font-weight="700" fill="#FFFDF9">并行只读派发 (Promise.all · &lt;10ms)</text>
+          <rect x="593" y="186" width="265" height="44" rx="8" fill="#1A352A" stroke="#2D5A47"/>
+          <text x="725" y="213" text-anchor="middle" font-size="12" font-weight="700" fill="#FFFDF9">Token-by-Token SSE 实时推送网关</text>
+          <rect x="878" y="186" width="264" height="44" rx="8" fill="#1B5E43"/>
+          <text x="1010" y="213" text-anchor="middle" font-size="12" font-weight="700" fill="#FFFDF9">双级失败路由 (Exit 1 重写 / Exit 2 调线)</text>
+
+          <path d="M300 246 V278" stroke="#1B5E43" stroke-width="2" marker-end="url(#a2-pine)"/>
+          <path d="M900 246 V278" stroke="#A24134" stroke-width="2" marker-end="url(#a2-rust)"/>
+
+          <!-- Layer 2: Worker Pool with Physical Isolation Wall -->
+          <rect x="20" y="280" width="700" height="165" rx="12" fill="#E5F1EA" stroke="#1B5E43" stroke-width="1.5"/>
+          <text x="38" y="305" font-family="monospace" font-size="11" font-weight="800" fill="#144532">LAYER 2A · 作者侧 Worker 池（可见作者真相与计划）</text>
+
+          <rect x="38" y="320" width="152" height="106" rx="8" fill="#FFFDF9" stroke="#1B5E43" stroke-width="1.2"/>
+          <text x="50" y="344" font-size="13" font-weight="800" fill="#12261E">Memory Scout</text>
+          <text x="50" y="364" font-size="11" fill="#51655C">• 粗到细检索</text>
+          <text x="50" y="382" font-size="11" fill="#51655C">• HippoRAG PPR</text>
+          <text x="50" y="400" font-size="11" fill="#51655C">• 双时序事实切片</text>
+
+          <rect x="204" y="320" width="156" height="106" rx="8" fill="#FFFDF9" stroke="#1B5E43" stroke-width="1.2"/>
+          <text x="216" y="344" font-size="13" font-weight="800" fill="#12261E">Scene Brief</text>
+          <text x="216" y="364" font-size="11" fill="#51655C">• 拆分 CAN_WRITE</text>
+          <text x="216" y="382" font-size="11" fill="#51655C">• 拆分 SECRET</text>
+          <text x="216" y="400" font-size="11" fill="#51655C">• 注入读者预期</text>
+
+          <rect x="374" y="320" width="160" height="106" rx="8" fill="#FBF1DF" stroke="#B26A1F" stroke-width="1.5"/>
+          <text x="386" y="344" font-size="13" font-weight="800" fill="#12261E">Writer / Actor</text>
+          <text x="386" y="364" font-size="11" fill="#51655C">• Flash / V4-Pro</text>
+          <text x="386" y="382" font-size="11" fill="#51655C">• 真流式生成正文</text>
+          <text x="386" y="400" font-size="11" fill="#51655C">• 暗中遵守秘密</text>
+
+          <rect x="548" y="320" width="156" height="106" rx="8" fill="#FFFDF9" stroke="#12261E" stroke-width="1.2"/>
+          <text x="560" y="344" font-size="13" font-weight="800" fill="#12261E">Rule &amp; Leak Guard</text>
+          <text x="560" y="364" font-size="11" fill="#51655C">• 确定性防泄密</text>
+          <text x="560" y="382" font-size="11" fill="#51655C">• 体裁视听/格式检</text>
+          <text x="560" y="400" font-size="11" fill="#51655C">• 角色知情防越界</text>
+
+          <!-- Physical Wall -->
+          <line x1="740" y1="272" x2="740" y2="452" stroke="#A24134" stroke-width="3" stroke-dasharray="8 5"/>
+          <rect x="706" y="346" width="68" height="48" rx="6" fill="#A24134"/>
+          <text x="740" y="366" text-anchor="middle" font-size="10.5" font-weight="800" fill="#FFFDF9">物理隔离</text>
+          <text x="740" y="383" text-anchor="middle" font-size="10" fill="#FBE9E5">仅传正文</text>
+
+          <!-- Layer 2B: Reader & Background -->
+          <rect x="760" y="280" width="400" height="165" rx="12" fill="#FBE9E5" stroke="#A24134" stroke-width="1.5"/>
+          <text x="778" y="305" font-family="monospace" font-size="11" font-weight="800" fill="#A24134">LAYER 2B · 盲测读者区与异步整理</text>
+
+          <rect x="778" y="320" width="176" height="106" rx="8" fill="#FFFDF9" stroke="#A24134" stroke-width="1.4"/>
+          <text x="790" y="344" font-size="13" font-weight="800" fill="#12261E">Blind Reader Sim</text>
+          <text x="790" y="364" font-size="11" fill="#51655C">• 零作者秘密输入</text>
+          <text x="790" y="382" font-size="11" fill="#51655C">• 输出新知/怀疑/线索</text>
+          <text x="790" y="400" font-size="11" fill="#51655C">• 4 维情绪与困惑度</text>
+
+          <rect x="968" y="320" width="174" height="106" rx="8" fill="#FFFDF9" stroke="#1B5E43" stroke-width="1.2"/>
+          <text x="980" y="344" font-size="13" font-weight="800" fill="#12261E">Sleep Consolidator</text>
+          <text x="980" y="364" font-size="11" fill="#51655C">• 提交后后台运行</text>
+          <text x="980" y="382" font-size="11" fill="#51655C">• 增量更新摘要/PPR</text>
+          <text x="980" y="400" font-size="11" fill="#51655C">• 扫描遗忘/孤儿伏笔</text>
+
+          <!-- Arrows to Memory Layer -->
+          <path d="M114 426 V482" stroke="#1B5E43" stroke-width="2" marker-end="url(#a2-pine)"/>
+          <path d="M866 426 V482" stroke="#A24134" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#a2-rust)"/>
+          <path d="M1055 426 V482" stroke="#B26A1F" stroke-width="2" marker-end="url(#a2-amber)"/>
+
+          <!-- Layer 3: Four-Tier Million-Word Memory Engine -->
+          <rect x="20" y="484" width="1140" height="176" rx="14" fill="#EFEAE0" stroke="#D8CEBC" stroke-width="1.5"/>
+          <text x="38" y="510" font-family="monospace" font-size="11" font-weight="800" fill="#12261E">MEMORY ENGINE · 四层百万字级叙事记忆底座（本地 SQLite WAL + FTS5 Trigram + 内存稀疏图）</text>
+
+          <rect x="38" y="526" width="210" height="114" rx="10" fill="#FFFDF9" stroke="#12261E" stroke-width="1.4"/>
+          <text x="52" y="550" font-size="13" font-weight="800" fill="#12261E">L0 · 原文证据库</text>
+          <text x="52" y="570" font-size="11" fill="#51655C">chapters / memory_chunks</text>
+          <text x="52" y="588" font-size="11" fill="#51655C">UTF-16 精确锚定 + 版本号</text>
+          <text x="52" y="608" font-size="11" font-weight="700" fill="#1B5E43">原则：原文永不丢失</text>
+
+          <rect x="262" y="526" width="215" height="114" rx="10" fill="#FFFDF9" stroke="#1B5E43" stroke-width="1.4"/>
+          <text x="276" y="550" font-size="13" font-weight="800" fill="#12261E">L1 · 双时序知识图谱</text>
+          <text x="276" y="570" font-size="11" fill="#51655C">Zep/Graphiti 风格边失效</text>
+          <text x="276" y="588" font-size="11" fill="#51655C">valid_from/to + superseded_by</text>
+          <text x="276" y="608" font-size="11" font-weight="700" fill="#1B5E43">支持倒叙按 Tick 精准切片</text>
+
+          <rect x="491" y="526" width="215" height="114" rx="10" fill="#FFFDF9" stroke="#B26A1F" stroke-width="1.4"/>
+          <text x="505" y="550" font-size="13" font-weight="800" fill="#12261E">L2 · 故事线与伏笔台账</text>
+          <text x="505" y="570" font-size="11" fill="#51655C">story_beats + foreshadowing_meta</text>
+          <text x="505" y="588" font-size="11" fill="#51655C">8 阶段状态机 + 原文证据链</text>
+          <text x="505" y="608" font-size="11" font-weight="700" fill="#B26A1F">作者计划严禁混入正史</text>
+
+          <rect x="720" y="526" width="210" height="114" rx="10" fill="#FFFDF9" stroke="#A24134" stroke-width="1.4"/>
+          <text x="734" y="550" font-size="13" font-weight="800" fill="#12261E">L3 · 读者快照与金字塔</text>
+          <text x="734" y="570" font-size="11" fill="#51655C">reader_snapshots + H-MEM</text>
+          <text x="734" y="588" font-size="11" fill="#51655C">事件→场景→剧情线→卷→全书</text>
+          <text x="734" y="608" font-size="11" font-weight="700" fill="#A24134">仅记录读者实际看到的内容</text>
+
+          <rect x="944" y="526" width="198" height="114" rx="10" fill="#0F1F19" stroke="#2D5A47" stroke-width="1.4"/>
+          <text x="958" y="550" font-size="13" font-weight="800" fill="#86EFAC">内存 HippoRAG PPR</text>
+          <text x="958" y="570" font-size="11" fill="#C7DFD0">实体-事件-段落稀疏图</text>
+          <text x="958" y="588" font-size="11" fill="#C7DFD0">10 轮 PageRank &lt; 5ms</text>
+          <text x="958" y="608" font-size="11" font-weight="700" fill="#FDE68A">跨三百章多跳暗线召回</text>
+        </svg>
+      </div>
+    </section>
+
+    <!-- DIAGRAM 3: AGENT DUAL-PERSPECTIVE WORKFLOW -->
+    <section class="deck" id="agent-flow">
+      <div class="deck-head">
+        <div>
+          <div class="kicker">03 / AGENT EXECUTION WORKFLOW &amp; DUAL-EXIT LOOP</div>
+          <h2>Writer–Reader 双视角 Agent 执行工作流图</h2>
+        </div>
+        <p>单场创作的完整闭环：前台真流式可见、中段盲测防剧透与防困惑、尾部原子提交与后台零阻塞整理。</p>
+      </div>
+      <div class="deck-body">
+        <svg class="diagram" viewBox="0 0 1180 510" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <marker id="a3-pine" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#1B5E43"/></marker>
+            <marker id="a3-rust" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#A24134"/></marker>
+            <marker id="a3-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#B26A1F"/></marker>
+          </defs>
+
+          <!-- Main forward flow -->
+          <rect x="24" y="42" width="165" height="126" rx="10" fill="#E5F1EA" stroke="#1B5E43" stroke-width="1.6"/>
+          <text x="40" y="68" font-family="monospace" font-size="10" font-weight="800" fill="#1B5E43">STAGE 1 · ~5ms</text>
+          <text x="40" y="90" font-size="14" font-weight="800" fill="#12261E">并行取证</text>
+          <text x="40" y="112" font-size="11" fill="#51655C">粗到细 + PPR 多跳</text>
+          <text x="40" y="130" font-size="11" fill="#51655C">双时序事实 + 伏笔</text>
+          <text x="40" y="148" font-size="11" fill="#51655C">上场读者快照</text>
+
+          <path d="M189 105 H220" stroke="#1B5E43" stroke-width="2" marker-end="url(#a3-pine)"/>
+
+          <rect x="222" y="42" width="165" height="126" rx="10" fill="#FFFDF9" stroke="#1B5E43" stroke-width="1.6"/>
+          <text x="238" y="68" font-family="monospace" font-size="10" font-weight="800" fill="#1B5E43">STAGE 2</text>
+          <text x="238" y="90" font-size="14" font-weight="800" fill="#12261E">信息分层</text>
+          <text x="238" y="112" font-size="11" fill="#51655C">✅ 可直接写进正文</text>
+          <text x="238" y="130" font-size="11" fill="#A24134">🔒 只能暗中遵守</text>
+          <text x="238" y="148" font-size="11" fill="#51655C">🎯 预期读者反应</text>
+
+          <path d="M387 105 H418" stroke="#1B5E43" stroke-width="2" marker-end="url(#a3-pine)"/>
+
+          <rect x="420" y="42" width="170" height="126" rx="10" fill="#FBF1DF" stroke="#B26A1F" stroke-width="1.8"/>
+          <text x="436" y="68" font-family="monospace" font-size="10" font-weight="800" fill="#B26A1F">STAGE 3 · 真流式</text>
+          <text x="436" y="90" font-size="14" font-weight="800" fill="#12261E">Writer 生成</text>
+          <text x="436" y="112" font-size="11" fill="#51655C">DS-V4.1-Flash 1214</text>
+          <text x="436" y="130" font-size="11" fill="#51655C">或 V4-Pro 强主笔</text>
+          <text x="436" y="148" font-size="11" fill="#51655C">Token 实时推送 UI</text>
+
+          <path d="M590 105 H621" stroke="#B26A1F" stroke-width="2" marker-end="url(#a3-amber)"/>
+
+          <rect x="623" y="42" width="165" height="126" rx="10" fill="#FFFDF9" stroke="#12261E" stroke-width="1.6"/>
+          <text x="639" y="68" font-family="monospace" font-size="10" font-weight="800" fill="#12261E">STAGE 4 · ~1ms</text>
+          <text x="639" y="90" font-size="14" font-weight="800" fill="#12261E">规则初检</text>
+          <text x="639" y="112" font-size="11" fill="#51655C">防秘密原句直说</text>
+          <text x="639" y="130" font-size="11" fill="#51655C">剧本防心理独白</text>
+          <text x="639" y="148" font-size="11" fill="#51655C">硬错直接退回重写</text>
+
+          <path d="M788 105 H819" stroke="#A24134" stroke-width="2" marker-end="url(#a3-rust)"/>
+
+          <rect x="821" y="42" width="165" height="126" rx="10" fill="#FBE9E5" stroke="#A24134" stroke-width="1.8"/>
+          <text x="837" y="68" font-family="monospace" font-size="10" font-weight="800" fill="#A24134">STAGE 5 · 物理隔离</text>
+          <text x="837" y="90" font-size="14" font-weight="800" fill="#12261E">Blind Reader</text>
+          <text x="837" y="112" font-size="11" fill="#51655C">仅读已接受+候选正文</text>
+          <text x="837" y="130" font-size="11" fill="#51655C">输出新知/怀疑/线索</text>
+          <text x="837" y="148" font-size="11" fill="#51655C">4 维情绪与困惑度</text>
+
+          <path d="M986 105 H1017" stroke="#1B5E43" stroke-width="2" marker-end="url(#a3-pine)"/>
+
+          <rect x="1019" y="42" width="140" height="126" rx="10" fill="#12261E"/>
+          <text x="1033" y="68" font-family="monospace" font-size="10" font-weight="800" fill="#86EFAC">STAGE 6</text>
+          <text x="1033" y="90" font-size="14" font-weight="800" fill="#FFFDF9">预期比对</text>
+          <text x="1033" y="112" font-size="11" fill="#C7DFD0">match 通过</text>
+          <text x="1033" y="130" font-size="11" fill="#FDE68A">太弱/泄密/困惑</text>
+          <text x="1033" y="148" font-size="11" fill="#FCA5A5">目标冲突</text>
+
+          <!-- Success Path -->
+          <path d="M1089 168 V245 H820" stroke="#1B5E43" stroke-width="2.2" fill="none" marker-end="url(#a3-pine)"/>
+          <text x="955" y="236" text-anchor="middle" font-size="11.5" font-weight="800" fill="#1B5E43">✅ 符合预期：作者一键采纳（可先手动微调）</text>
+
+          <rect x="480" y="212" width="336" height="96" rx="12" fill="#E5F1EA" stroke="#1B5E43" stroke-width="1.8"/>
+          <text x="498" y="238" font-size="14" font-weight="800" fill="#12261E">原子提交 (Single SQLite Transaction)</text>
+          <text x="498" y="260" font-size="11.5" fill="#51655C">同时落盘：正文 + 章节历史 + 检索块重建</text>
+          <text x="498" y="278" font-size="11.5" fill="#51655C">+ 读者认知快照 + 伏笔阶段证据 + 节拍状态点亮</text>
+          <text x="498" y="296" font-size="11" font-weight="700" fill="#1B5E43">⚡ 立即返回前端，零阻塞写作</text>
+
+          <path d="M480 260 H356" stroke="#1B5E43" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#a3-pine)"/>
+
+          <rect x="24" y="212" width="328" height="96" rx="12" fill="#0F1F19" stroke="#2D5A47" stroke-width="1.4"/>
+          <text x="42" y="238" font-size="13.5" font-weight="800" fill="#86EFAC">后台 Sleep Consolidation（异步零阻塞）</text>
+          <text x="42" y="260" font-size="11.5" fill="#C7DFD0">• 增量更新分层摘要金字塔（只改相关节点）</text>
+          <text x="42" y="278" font-size="11.5" fill="#C7DFD0">• 刷新内存 HippoRAG PPR 邻接图缓存</text>
+          <text x="42" y="296" font-size="11.5" fill="#FDE68A">• 巡检全书遗忘/孤儿伏笔并推送温和提醒</text>
+
+          <!-- Failure Exits -->
+          <rect x="24" y="352" width="540" height="128" rx="12" fill="#FBE9E5" stroke="#A24134" stroke-width="1.6"/>
+          <text x="42" y="378" font-family="monospace" font-size="11" font-weight="800" fill="#A24134">FAILURE EXIT 1 · 定向局部重写（自动循环最多 2 轮，不推翻全场）</text>
+          <text x="42" y="402" font-size="12" fill="#12261E">触发条件：① 初检发现秘密直说 / 角色开天眼 / 剧本心理独白过多</text>
+          <text x="42" y="422" font-size="12" fill="#12261E">          ② 盲测读者完全没注意到伏笔（暗示太弱）</text>
+          <text x="42" y="442" font-size="12" fill="#12261E">          ③ 盲测读者直接猜破真相（泄密）或困惑度 ≥ 65（信息断层）</text>
+          <text x="42" y="464" font-size="11.5" font-weight="700" fill="#A24134">动作：仅把具体偏差指令交回 Writer 局部微调，再次流式输出</text>
+
+          <rect x="616" y="352" width="543" height="128" rx="12" fill="#FBF1DF" stroke="#B26A1F" stroke-width="1.6"/>
+          <text x="634" y="378" font-family="monospace" font-size="11" font-weight="800" fill="#B26A1F">FAILURE EXIT 2 · 暂停并回退故事线调整计划</text>
+          <text x="634" y="402" font-size="12" fill="#12261E">触发条件：① 本场目标存在内在矛盾（如同时要求保密与彻底揭晓）</text>
+          <text x="634" y="422" font-size="12" fill="#12261E">          ② 连续 2 轮局部重写仍无法同时满足所有约束</text>
+          <text x="634" y="442" font-size="12" fill="#12261E">动作：不强行覆盖记忆，在副驾标红并引导作者回到「故事线画布」</text>
+          <text x="634" y="464" font-size="11.5" font-weight="700" fill="#B26A1F">把冲突拆分为两个先后节拍，重新安排信息揭示节奏</text>
+
+          <path d="M564 416 H614" stroke="#A24134" stroke-width="2" marker-end="url(#a3-rust)"/>
+          <path d="M505 352 V170" stroke="#A24134" stroke-width="1.8" stroke-dasharray="6 4" marker-end="url(#a3-rust)"/>
+        </svg>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

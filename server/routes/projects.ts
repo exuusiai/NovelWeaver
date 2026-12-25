@@ -1,3 +1,4 @@
+import { policyFromRow, policyPatch, readPolicy, resolvePolicy, savePolicy } from '../planning-policy.ts'
 import { maxParts, maxUnits, storedFormats } from '../../shared/formats.ts'
 import fs from 'node:fs'
 import { Router } from 'express'
@@ -17,29 +18,51 @@ export const projectsRouter = Router()
 projectsRouter.get('/api/health', (_req, res) => res.json({ ok: true, database: 'sqlite', model: getModelStatus() }))
 
 projectsRouter.get('/api/projects', (_req, res) => {
-  const projects = sql.all<Record<string, unknown>>(`SELECT p.*,
+  const projects = sql.all<{ word_goal: number; policy: string | null }>(`SELECT p.*, s.policy,
     (SELECT COUNT(*) FROM chapters c WHERE c.project_id = p.id) chapter_count,
     (SELECT COALESCE(SUM(LENGTH(c.content)), 0) FROM chapters c WHERE c.project_id = p.id) character_count,
     (SELECT COUNT(*) FROM entities e WHERE e.project_id = p.id) entity_count,
     (SELECT COUNT(*) FROM reviews r WHERE r.project_id = p.id AND r.status = 'open') open_review_count
-    FROM projects p ORDER BY p.updated_at DESC`)
-  res.json(projects)
+    FROM projects p LEFT JOIN project_planning_policies s ON s.project_id=p.id ORDER BY p.updated_at DESC`)
+  res.json(projects.map(({ policy, ...project }) => ({ ...project, planningPolicy: policyFromRow(project.word_goal, policy) })))
 })
 
 projectsRouter.post('/api/projects', (req, res) => {
   const body = z.object({
     formatType: z.enum(storedFormats).optional(), format_type: z.enum(storedFormats).optional(),
     name: z.string().min(1), genre: z.string().default(''), premise: z.string().default(''),
-    wordGoal: z.number().int().positive().default(100000),
+    wordGoal: z.number().int().positive().optional(), planningPolicy: policyPatch.optional(),
     plannedParts: z.number().int().positive().max(maxParts).optional(),
     unitsPerPart: z.number().int().positive().max(maxUnits).optional(),
   }).refine(b => Boolean(b.plannedParts) === Boolean(b.unitsPerPart)).parse(req.body)
   if (body.formatType && body.format_type && body.formatType !== body.format_type)
     return res.status(400).json({ error: '项目体裁字段不一致。' })
   const projectId = sql.id(); const stamp = sql.now()
-  sql.run('INSERT INTO projects (id, name, genre, premise, status, word_goal, imported, created_at, updated_at, format_type, planned_parts, units_per_part) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', projectId, body.name, body.genre, body.premise, 'active', body.wordGoal, 0, stamp, stamp, body.formatType ?? body.format_type ?? 'novel', body.plannedParts ?? null, body.unitsPerPart ?? null)
-  ensureDefaultVolume(projectId)
-  res.status(201).json(requireProject(projectId))
+  const goal = body.wordGoal ?? body.planningPolicy?.wordGoal ?? 100000
+  const policy = resolvePolicy(goal, body.planningPolicy ?? (body.plannedParts && body.unitsPerPart ? {
+    plannedVolumes: body.plannedParts, plannedChaptersPerVolume: body.unitsPerPart,
+    targetWordsPerChapter: Math.min(20000, Math.max(500, Math.round(goal / (body.plannedParts * body.unitsPerPart)))),
+  } : {}))
+  db.transaction(() => {
+    sql.run('INSERT INTO projects (id,name,genre,premise,word_goal,created_at,updated_at,format_type) VALUES (?,?,?,?,?,?,?,?)',
+      projectId, body.name, body.genre, body.premise, goal, stamp, stamp, body.formatType ?? body.format_type ?? 'novel')
+    savePolicy(projectId, policy)
+    ensureDefaultVolume(projectId)
+  })()
+  res.status(201).json({ ...requireProject(projectId), planningPolicy: policy })
+})
+
+projectsRouter.get('/api/projects/:projectId/planning-policy', (req, res) => {
+  res.json(readPolicy(req.params.projectId))
+})
+
+projectsRouter.patch('/api/projects/:projectId/planning-policy', (req, res) => {
+  const id = req.params.projectId
+  const current = readPolicy(id)
+  const patch = policyPatch.parse(req.body)
+  const policy = resolvePolicy(patch.wordGoal ?? current.wordGoal, patch, current)
+  db.transaction(() => savePolicy(id, policy))()
+  res.json(policy)
 })
 
 projectsRouter.get('/api/projects/:projectId', (req, res) => {
@@ -52,17 +75,20 @@ projectsRouter.get('/api/projects/:projectId', (req, res) => {
     (SELECT COUNT(*) FROM foreshadowing WHERE project_id = ? AND status != 'resolved') open_foreshadowing,
     (SELECT COUNT(*) FROM reviews WHERE project_id = ? AND status = 'open') open_reviews`,
     req.params.projectId, req.params.projectId, req.params.projectId, req.params.projectId, req.params.projectId, req.params.projectId)
-  res.json({ ...project, metrics })
+  res.json({ ...project, metrics, planningPolicy: readPolicy(req.params.projectId) })
 })
 
 projectsRouter.patch('/api/projects/:projectId', (req, res) => {
-  requireProject(req.params.projectId)
   const body = z.object({ name: z.string().min(1).optional(), genre: z.string().optional(), premise: z.string().optional(), status: z.enum(['active', 'completed']).optional(), wordGoal: z.number().int().positive().optional() }).parse(req.body)
   const current = requireProject(req.params.projectId)
-  sql.run(`UPDATE projects SET name=?, genre=?, premise=?, status=?, word_goal=?, updated_at=? WHERE id=?`,
-    body.name ?? current.name, body.genre ?? current.genre, body.premise ?? current.premise,
-    body.status ?? current.status, body.wordGoal ?? current.word_goal, sql.now(), req.params.projectId)
-  res.json(requireProject(req.params.projectId))
+  const policy = resolvePolicy(body.wordGoal ?? Number(current.word_goal), {}, readPolicy(req.params.projectId))
+  db.transaction(() => {
+    sql.run(`UPDATE projects SET name=?, genre=?, premise=?, status=?, word_goal=?, updated_at=? WHERE id=?`,
+      body.name ?? current.name, body.genre ?? current.genre, body.premise ?? current.premise,
+      body.status ?? current.status, body.wordGoal ?? current.word_goal, sql.now(), req.params.projectId)
+    if (body.wordGoal !== undefined) savePolicy(req.params.projectId, policy)
+  })()
+  res.json({ ...requireProject(req.params.projectId), planningPolicy: policy })
 })
 
 projectsRouter.delete('/api/projects/:projectId', (req, res) => {
@@ -146,6 +172,7 @@ projectsRouter.post('/api/projects/restore', asyncRoute(async (req, res) => {
 
     sql.run('UPDATE projects SET format_type=?, import_revision=?, planned_parts=?, units_per_part=? WHERE id=?',
       String(source.format_type || 'novel'), Number(source.import_revision) || 0, Number(source.planned_parts) || null, Number(source.units_per_part) || null, newId)
+    savePolicy(newId, resolvePolicy(Number(source.word_goal) || 100000, policyPatch.parse(payload.planningPolicy ?? {})))
     insertRows('volumes', remap(payload.volumes))
     insertRows('chapters', remap(payload.chapters))
     insertRows('chapter_marks', remap(payload.chapterMarks), { chapter_id: 'chapters' }, false)

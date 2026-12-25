@@ -1,3 +1,4 @@
+import { createAnalysisJob } from './routes/analysis-service.ts'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { Server } from 'node:http'
 import { app } from './index.ts'
@@ -39,8 +40,9 @@ async function json(path: string, body?: unknown, method = body === undefined ? 
   else expect(response.ok, JSON.stringify(data).slice(0, 500)).toBe(true)
   return data
 }
-async function project() {
-  const row = await json('/api/projects', { name: '试作', premise: '信件从未来寄来。' })
+async function project(plannedVolumes?: number, plannedChaptersPerVolume = 1) {
+  const budget = plannedVolumes ? { wordGoal: plannedVolumes * plannedChaptersPerVolume * 3000, planningPolicy: { plannedVolumes } } : {}
+  const row = await json('/api/projects', { name: '试作', ...budget, premise: '信件从未来寄来。' })
   return { projectId: row.id as string, root: '/api/projects/' + row.id }
 }
 function mockGateway(reply: (prompt: string, request: { messages: { content: string }[]; response_format: unknown; max_tokens: number }) => unknown) {
@@ -109,7 +111,7 @@ describe('interactive generation', () => {
   })
 
   it('generates and verifies a long guided outline, adopts it, applies the plan and streams a chapter', async () => {
-    const { projectId, root } = await project()
+    const { projectId, root } = await project(1)
     const outline = '## 第一卷\n' + '时间回环后，林雾收到了来自未来的信。\n'.repeat(160)
     mockGateway(prompt => {
       if (prompt.includes('把大纲拆成')) return {
@@ -262,7 +264,7 @@ describe('workflow mutations', () => {
 
 describe('recursive outline planning', () => {
   it('plans volumes first, then upserts chapters, beats and boundaries only in the requested volume', async () => {
-    const { root } = await project()
+    const { root } = await project(2)
     const book = await json(root + '/outlines', { status: 'current', content: '林雾要找到寄信人。' })
     const [initial] = await json(root + '/volumes')
     mockGateway(() => ({ volumes: [{ title: '回环', summary: '收到信件' }, { title: '出海', summary: '出发寻人' }] }))
@@ -304,6 +306,7 @@ describe('recursive outline planning', () => {
     expect(await json(split(second.id), {})).toMatchObject({ skippedChapters: 1 })
     expect((await json(root + '/chapters'))[1]).toMatchObject({ content: '灯火摇曳。', detailed_outline: '作者细纲' })
 
+    await json(root + '/planning-policy', { plannedChaptersPerVolume: 2 }, 'PATCH')
     // A foreign beat ID on a later row must roll back earlier inserts.
     mockGateway(() => ({ chapters: [{ ...chapter, title: '新增章' }, { ...chapter, beatId: originalBeat.id }] }))
     await json(split(second.id), {}, 'POST', 409)
@@ -312,7 +315,7 @@ describe('recursive outline planning', () => {
   })
 
   it('rejects a stale volume plan if an author edits the arc during generation', async () => {
-    const { root } = await project()
+    const { root } = await project(1)
     const [volume] = await json(root + '/volumes')
     mockGateway(async () => {
       await json('/api/volumes/' + volume.id, { summary: '新构思' }, 'PATCH')
@@ -348,7 +351,7 @@ it('restarts a truncated writer stream without appending the partial draft or dr
 describe('atomic full-book planning', () => {
   const volumes = ['回环', '出海', '归航'].map(title => ({ title, summary: title + '的细纲' }))
   it('writes all three volumes with ordered chapters, detailed outlines and associated beats', async () => {
-    const { root } = await project()
+    const { root } = await project(3, 2)
     const book = await json(root + '/outlines', { status: 'current', content: '第一卷\n第二卷\n第三卷' })
     const calls: string[] = []
     mockGateway(prompt => {
@@ -370,7 +373,7 @@ describe('atomic full-book planning', () => {
     }
   })
   it('saves the countdown outline with one book call and four separately scoped chapter calls', async () => {
-    const { root } = await project()
+    const { root } = await project(4)
     const titles = ['第一卷：断裂的链', '第二卷：第七份证词', '第三卷：沉默的代价', '第四卷：合法的真相']
     const content = ['- 卷1末：剩余70天', '- 卷2末：剩余45天', '- 卷3末：剩余20天', '- 卷4-3：最后10天',
       ...titles.map((title, i) => '**' + title + '**\n线索' + i)].join('\n')
@@ -399,7 +402,7 @@ describe('atomic full-book planning', () => {
   })
 
   it('reuses saved volumes and chapters when the next book response changes title formatting', async () => {
-    const { root } = await project()
+    const { root } = await project(2)
     const book = await json(root + '/outlines', { status: 'current', content: '## **第一卷：断裂的链**\n现场勘查\n__第二卷：第七份证词__\n提审证人' })
     const split = '/api/outlines/' + book.id + '/split-volumes'
     let titles = ['第一卷：断裂的链', '第二卷：第七份证词']
@@ -418,7 +421,7 @@ describe('atomic full-book planning', () => {
   })
 
   it('does not commit early volumes when the last volume is still invalid after retry', async () => {
-    const { root } = await project()
+    const { root } = await project(3)
     const book = await json(root + '/outlines', { status: 'current', content: '从来信到归航' })
     const before = await json(root + '/volumes')
     let failures = 0
@@ -437,7 +440,7 @@ describe('atomic full-book planning', () => {
 })
 
 it('retries a length finish even if the partial book is syntactically valid', async () => {
-  const { root } = await project()
+  const { root } = await project(2)
   const book = await json(root + '/outlines', { status: 'current', content: '从第一封信到归航' })
   const volumes = ['海岸', '远洋'].map(title => ({ title, summary: '潮汐' }))
   let calls = 0
@@ -579,4 +582,90 @@ it('blocks a direct leak from a second linked beat in both streaming and task pr
   const draft = await json('/api/ai/generate', { ...input, task: 'prose' })
   expect(draft.executionStatus).toBe('pending')
   expect(draft.verification.program).toContainEqual(expect.objectContaining({ name: 'secret_leak', status: 'fail' }))
+})
+
+describe('planning policy', () => {
+  it('persists the selected lifecycle and recalculates chapter counts without changing manuscript data', async () => {
+    const created = await json('/api/projects', { name: '长篇', wordGoal: 1000000, planningPolicy: { foreshadowingPreset: 'light' } })
+    const root = '/api/projects/' + created.id
+    const url = root + '/planning-policy'
+    expect(created.planningPolicy.foreshadowingStages).toEqual(['构思', '已埋设', '已回收'])
+    expect(await json(url)).toEqual(created.planningPolicy)
+    const clue = await json(root + '/foreshadowing', { title: '钥匙' })
+    const chapter = await json(root + '/chapters', { title: '开端', content: '夜雾' })
+    for (const [foreshadowingPreset, length] of [['standard', 5], ['mystery', 8]] as const) {
+      const policy = await json(url, { foreshadowingPreset }, 'PATCH')
+      expect(policy.foreshadowingStages).toHaveLength(length)
+      expect((await json(root + '/foreshadowing-v2')).stages).toEqual(policy.foreshadowingStages)
+    }
+    const stages = ['预兆', '重现', '惊醒', '破案']
+    const next = await json(url, { foreshadowingPreset: 'custom', foreshadowingStages: stages,
+      wordGoal: 900000, targetWordsPerChapter: 2500, plannedVolumes: 6, foreshadowingDensity: 'low' }, 'PATCH')
+    expect(next.plannedChaptersPerVolume).toBe(60)
+    expect((await json(root)).planningPolicy).toEqual(next)
+    expect((await json(root)).word_goal).toBe(900000)
+    const restored = await json('/api/projects/restore', await json(root + '/export'))
+    expect(await json('/api/projects/' + restored.id + '/planning-policy')).toEqual(next)
+    await json('/api/foreshadowing/' + clue.id + '/meta', { stage: '破案' }, 'PATCH')
+    expect((await json(root + '/foreshadowing-v2')).items[0]).toMatchObject({ stage: '破案', status: 'resolved' })
+    await json(url, { foreshadowingStages: ['重复', '重复'] }, 'PATCH', 400)
+    expect(await json(url)).toEqual(next)
+    expect((await json(root + '/chapters'))[0]).toEqual(chapter)
+    await json(root, { wordGoal: 1200000 }, 'PATCH')
+    expect((await json(url)).plannedChaptersPerVolume).toBe(80)
+  })
+})
+
+it('supersedes paused and orphaned jobs, queues behind a live analysis and runs two batches in parallel', async () => {
+  const { root, projectId } = await project()
+  for (const name of ['甲', '乙', '丙'])
+    await json(root + '/chapters', { title: name, content: name.repeat(13000) })
+  const old = ['paused', 'queued', 'running'].map(status => {
+    const id = createAnalysisJob(projectId, { status: 'failed' })
+    sql.run('UPDATE analysis_jobs SET status=? WHERE id=?', status, id)
+    return id
+  })
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  let active = 0, peak = 0
+  mockGateway(async prompt => {
+    if (prompt.includes('分析以下文稿')) {
+      active++
+      peak = Math.max(peak, active)
+      await gate
+      active--
+    }
+    return { characters: [], entities: [], events: [], relations: [], plotlines: [] }
+  })
+  const first = await json(root + '/analysis/jobs', {}, 'POST', 202)
+  const job = (id: string) => json('/api/analysis/jobs/' + id)
+  for (const id of old) expect((await job(id)).status).toBe('canceled')
+  await vi.waitFor(() => expect(active).toBe(2))
+  const second = await json(root + '/analysis/second-pass', {}, 'POST', 202)
+  expect((await job(first.id)).status).toBe('running')
+  expect((await job(second.id)).status).toBe('queued')
+  release()
+  await vi.waitFor(async () => expect((await job(second.id)).status).toBe('completed'))
+  expect((await job(first.id)).status).toBe('completed')
+  expect(peak).toBe(2)
+})
+
+it('persists a complete million-character outline from the full-book route', async () => {
+  const { id } = await json('/api/projects', { name: '远航', wordGoal: 1000000 })
+  const root = '/api/projects/' + id
+  const book = await json(root + '/outlines', { status: 'current', content: '一次远航' })
+  mockGateway(prompt => {
+    const { planningPolicy } = JSON.parse(prompt.split('\n')[0])
+    if (prompt.includes('将全书总大纲')) return {
+      volumes: Array.from({ length: planningPolicy.plannedVolumes }, (_, i) => ({ title: '卷' + (i + 1), summary: '航程' + i })),
+    }
+    const [, start, end] = prompt.match(/本卷第 (\d+) 至第 (\d+) 章/)!
+    return { chapters: Array.from({ length: Number(end) - Number(start) + 1 }, (_, i) =>
+      ({ title: '航标' + (i + Number(start)), scenes: ['航船前进'] })) }
+  })
+  const result = await json('/api/outlines/' + book.id + '/split-volumes', { includeChapters: true })
+  expect(result).toMatchObject({ volumes: 7, chapters: 336, beats: 336 })
+  const rows = await json(root + '/chapters?view=outline')
+  expect(rows.map((ch: { position: number }) => ch.position)).toEqual(Array.from({ length: 336 }, (_, i) => i))
+  expect(rows.reduce((sum: number, ch: { target_words: number }) => sum + ch.target_words, 0)).toBe(1008000)
 })

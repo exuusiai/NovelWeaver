@@ -4,6 +4,7 @@ import { modes } from '../formats'
 interface BlueprintProps {
   format: LongFormat
   title: string
+  target: number
   words: number
   parts: number
   units: number
@@ -11,7 +12,7 @@ interface BlueprintProps {
 
 const number = (n: number) => Math.round(n).toLocaleString('zh-CN')
 
-export function LiveBlueprint({ format, title, words, parts, units }: BlueprintProps) {
+export function LiveBlueprint({ format, title, words, parts, units, target }: BlueprintProps) {
   const [part, unit] = structureUnits[format]
   const total = parts * units
   const script = format === 'screenplay'
@@ -46,13 +47,14 @@ export function LiveBlueprint({ format, title, words, parts, units }: BlueprintP
       <ol tabIndex={parts > 4 ? 0 : undefined} aria-label="结构明细">
         {markers.map(i => <li key={i}><b>{String(i + 1).padStart(2, '0')}</b>
           <span>{game ? '主线章' : '第' + (i + 1) + part} · {label(i)}</span>
-          <span>{units} {unit} / {script ? number(pages * i / parts) + '–' + number(pages * (i + 1) / parts) + ' 分' : number(words / parts) + ' 字'}</span>
+          <span>{units} {unit} / {script ? number(pages * i / parts) + '–' + number(pages * (i + 1) / parts) + ' 分' : number(units * target) + ' 字'}</span>
         </li>)}
       </ol>
     </div>
     <footer>
-      <div><small>平均每{unit}</small><strong>{number(Math.max(1, words / total))} 字</strong></div>
+      <div><small>每{unit}目标</small><strong>{number(target)} 字</strong></div>
       <div><small>{script ? '预计时长' : game ? '任务节点' : '全书章节'}</small><strong>{script ? pages + ' 分钟' : number(total) + ' ' + unit}</strong></div>
+      <small>预计 {number(total * target)} 字 · 覆盖率 {Math.round(total * target / words * 100)}%</small>
       {script && <small>按每页约 300 字、每页约 1 分钟估算</small>}
       {game && <small>分支、变量和结局为示意，可在大纲中调整</small>}
     </footer>
