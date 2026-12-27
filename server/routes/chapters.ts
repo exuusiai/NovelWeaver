@@ -1,3 +1,4 @@
+import { restoreRepair } from '../super-agent/auto-repair.ts'
 import { readPolicy } from '../planning/planning-policy.ts'
 import { storedFormats } from '../../shared/formats.ts'
 import { createNumberedChapter, type BeatOutline } from '../planning/beat-chapters.ts'
@@ -170,7 +171,7 @@ chaptersRouter.get('/api/chapters/:chapterId/history', (req, res) => {
   const chapter = sql.get<{ project_id: string }>('SELECT project_id FROM chapters WHERE id = ?', req.params.chapterId)
   if (!chapter) return res.status(404).json({ error: '章节不存在。' })
   const rows = sql.all<{ id: string; title: string; summary: string; word_count: number; content: string; created_at: string }>(
-    'SELECT id, title, summary, word_count, content, created_at, detailed_outline FROM chapter_history WHERE chapter_id = ? ORDER BY created_at DESC', req.params.chapterId)
+    'SELECT h.id,h.title,h.summary,h.word_count,h.content,h.created_at,h.detailed_outline,r.summary repair_summary FROM chapter_history h LEFT JOIN chapter_repairs r ON r.history_id=h.id WHERE h.chapter_id=? ORDER BY h.created_at DESC,h.rowid DESC', req.params.chapterId)
   res.json(rows.map(({ content, ...row }) => ({ ...row, preview: content.replace(/\s+/g, ' ').slice(0, 120), fullContent: content })))
 })
 
@@ -182,7 +183,8 @@ chaptersRouter.post('/api/chapters/:chapterId/history/:historyId/restore', (req,
   if (!version) return res.status(404).json({ error: '历史版本不存在。' })
   const stamp = sql.now()
   db.transaction(() => {
-    saveChapterHistory({ id: String(chapter.id), project_id: String(chapter.project_id), title: String(chapter.title), content: String(chapter.content), summary: String(chapter.summary ?? '') })
+    const redoId = saveChapterHistory({ id: String(chapter.id), project_id: String(chapter.project_id), title: String(chapter.title), content: String(chapter.content), summary: String(chapter.summary ?? '') })
+    restoreRepair(String(chapter.project_id),req.params.chapterId,version.id,redoId)
     sql.run(`UPDATE chapters SET title=?, content=?, summary=?, content_hash=?, analyzed_hash='', updated_at=? WHERE id=?`,
       version.title, version.content, version.summary, contentHash(version.content), stamp, req.params.chapterId)
     // 细纲随正文回到同一版本：快照里有细纲才覆盖（老快照无细纲时保持现状）

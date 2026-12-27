@@ -1,3 +1,5 @@
+import { castPriority } from '../core/characters.ts'
+import { endingContract, endingRole, payoffList, roleForChapter, unpaidClues } from '../planning/ending.ts'
 import { isScriptFormat } from '../formats/format-renderers.ts'
 import { writeScript } from '../formats/script-writer.ts'
 import { chapterSecrets, leakedClauses, matchesProseRevision, writingBeat } from '../core/prose.ts'
@@ -18,6 +20,13 @@ import {
 } from '../memory/memory-graph.ts'
 import { parseModelJson } from '../io/analyzer.ts'
 import { contentHash, rebuildChapterMemory, saveChapterHistory } from '../routes/helpers.ts'
+import { arbitrate, authorContext, resolveComparison, type ArbiterInput } from './arbiter.ts'
+import { projectSecretsToBehavioralCues, writerFilter } from './projection.ts'
+import { buildReaderMemory, recentChapters } from './reader-memory.ts'
+import { collectLocks, planPatch } from './patch.ts'
+import { readStyleAnchor, styleAnchor } from './style.ts'
+import type { HarnessDiagnostics, ReaderComparisonResult, ReaderState } from '../../shared/writer-reader.ts'
+export type { ReaderState, ReaderComparisonResult } from '../../shared/writer-reader.ts'
 
 export interface TargetReaderEffect {
   shouldNotice?: string[]
@@ -46,21 +55,6 @@ export interface SceneRunRequest {
   targetWords?: number
 }
 
-export interface ReaderState {
-  knownFacts: string[]
-  suspicions: string[]
-  misconceptions: string[]
-  rememberedClues: string[]
-  openQuestions: string[]
-  emotions: {
-    curiosity: number
-    tension: number
-    surprise: number
-    confusion: number
-  }
-  summary: string
-}
-
 export interface RuleIssue {
   type: 'secret_leak' | 'pov_violation' | 'fact_conflict' | 'format_violation' | 'missing_clue'
   severity: 'hard' | 'soft'
@@ -71,14 +65,6 @@ export interface RuleIssue {
 export interface RuleGuardResult {
   passed: boolean
   issues: RuleIssue[]
-}
-
-export interface ReaderComparisonResult {
-  verdict: 'match' | 'clue_too_weak' | 'spoiled' | 'confused' | 'goal_conflict'
-  passed: boolean
-  summary: string
-  rewriteGuidance: string
-  exitLevel: 'none' | 'exit_1_rewrite' | 'exit_2_replan'
 }
 
 export interface ScoutReport {
@@ -99,6 +85,7 @@ export interface SceneRunResult {
   attempts: number
   writerModel: string
   readerModel: string
+  diagnostics?: HarnessDiagnostics
   scoutReport: ScoutReport
   guard: RuleGuardResult
   readerState: ReaderState | null
@@ -120,7 +107,9 @@ export type SuperAgentEvent =
 
 // Physically isolated input type for Blind Reader: author secrets/plans CANNOT be passed here.
 export interface BlindReaderInput {
+  finale?: boolean
   acceptedProseHistory: string
+  recalledPassages?: string[]
   previousReaderSnapshot: ReaderState | null
   candidateProse: string
   formatProfile: FormatProfile
@@ -133,14 +122,7 @@ export interface WriterReaderAdapters {
   ) => AsyncGenerator<{ type: 'delta'; text: string } | { type: 'done'; text: string }>
   blindReader?: (input: BlindReaderInput, signal?: AbortSignal) => Promise<ReaderState>
   comparator?: (
-    args: {
-      goal: string
-      targetReaderEffect: TargetReaderEffect
-      secretConstraints: string[]
-      readerState: ReaderState
-      attempt: number
-      maxRevisions: number
-    },
+    args: ArbiterInput,
     signal?: AbortSignal,
   ) => Promise<ReaderComparisonResult>
 }
@@ -180,11 +162,12 @@ export function runDeterministicGuard(
     })
   }
 
-  for (const clause of leakedClauses(trimmed, secretConstraints)) {
+  const direct = secretConstraints.filter(secret => secret.trim() && trimmed.includes(secret))
+  for (const clause of new Set([...leakedClauses(trimmed, secretConstraints), ...direct])) {
     issues.push({
       type: 'secret_leak',
       severity: 'hard',
-      message: `候选正文疑似直接写破了禁止提前透露的秘密：「${clause}」。请改为通过动作、停顿或潜台词暗示。`,
+      message: '候选正文疑似提前揭示了受保护的信息。请改用动作、停顿或潜台词。',
       excerpt: clause,
     })
   }
@@ -196,31 +179,18 @@ export function runDeterministicGuard(
 }
 
 async function defaultBlindReader(input: BlindReaderInput, signal?: AbortSignal): Promise<ReaderState> {
-  const prevSummary = input.previousReaderSnapshot
-    ? `此前读者认知快照：\n- 已知事实：${input.previousReaderSnapshot.knownFacts.join('；') || '无'}\n- 已有怀疑：${input.previousReaderSnapshot.suspicions.join('；') || '无'}\n- 记住线索：${input.previousReaderSnapshot.rememberedClues.join('；') || '无'}`
-    : '这是读者首次进入该故事线。'
-
-  const system = `你是一名普通但认真的首次阅读读者（Blind Reader），正在阅读一部${input.formatProfile.label}。
-严格规则：
-1. 你完全不知道作者的后续大纲或隐藏真相，只能根据「已读前文」和「当前这一场正文」形成理解。
-2. 严禁过度脑补正文没有提供的答案；如果没看懂某段冲突或人物动机，请诚实报告高困惑度（confusion 0~100）。
-3. summary 用第一人称说说刚读完的感受。rememberedClues 优先摘录让你在意的原文细节，suspicions 可以写有依据的后续猜测。
-4. 必须严格输出 JSON 对象，包含字段：
-   knownFacts (string[]), suspicions (string[]), misconceptions (string[]), rememberedClues (string[]), openQuestions (string[]),
-   emotions ({ curiosity: 0-100, tension: 0-100, surprise: 0-100, confusion: 0-100 }), summary (string, <= 80字)。`
-
-  const user = `${prevSummary}\n\n【已接受前文摘要/片段】\n${input.acceptedProseHistory.slice(-2400) || '（无前文）'}\n\n【当前新读到的场景正文】\n${input.candidateProse.slice(0, 6000)}\n\n请只基于上述正文，返回你的真实阅读状态 JSON。`
+  const system = `你是一名普通但认真的首次阅读读者，正在读一部${input.formatProfile.label}。
+先顺着故事读。用第一人称随口说说刚才发生了什么、你有什么感觉。哪一两处具体细节让你停了一下？${input.finale ? '这是全书大结局。凭直觉评价结局收束感与伏笔回收满足度，哪些人物有了归宿、哪些承诺仍悬着？在 naturalReaction 和 summary 写出具体感受。无需猜测下一章，curiosity 低不扣分。' : '凭直觉，你猜接下来会怎样？没有特别在意的地方可以留空，不必寻找谜底。'}
+只根据已经读到的文字作答。再整理读到这里的累计印象，保留仍成立的旧印象，区分确知和猜测。读不懂的地方如实说。
+只返回 JSON 对象，包含 naturalReaction（第一反应）、highlightedQuotes（本场原文短语数组，最多两处）、suspicions（${input.finale ? '可留空' : '第一项写直觉猜测'}）、knownFacts、misconceptions、rememberedClues、openQuestions（以上均为字符串数组）、emotions（curiosity、tension、surprise、confusion 各 0~100）和 summary（第一人称简述，80字以内）。`
+  const user = [
+    input.previousReaderSnapshot && '【上次读完的印象】\n' + JSON.stringify(input.previousReaderSnapshot),
+    input.recalledPassages?.length && '【读过的原句】\n' + input.recalledPassages.join('\n…\n'),
+    input.acceptedProseHistory && '【最近读过的正文】\n' + input.acceptedProseHistory,
+    '【当前新读到的场景正文】\n' + input.candidateProse,
+  ].filter(Boolean).join('\n\n')
 
   const { text } = await fastJsonCompletion(system, user, { signal })
-  const fallback: ReaderState = {
-    knownFacts: [],
-    suspicions: [],
-    misconceptions: [],
-    rememberedClues: [],
-    openQuestions: [],
-    emotions: { curiosity: 50, tension: 50, surprise: 30, confusion: 20 },
-    summary: '读者完成了本场阅读。',
-  }
   const score = (value: unknown, fallback: number) => Number.isFinite(Number(value)) ? Number(value) : fallback
   const parsed = parseModelJson(text) as Partial<ReaderState>
   if (!parsed.emotions || typeof parsed.summary !== 'string') throw new Error('盲测读者返回的结果不完整，请重试。')
@@ -236,85 +206,37 @@ async function defaultBlindReader(input: BlindReaderInput, signal?: AbortSignal)
       surprise: score(parsed.emotions?.surprise, 30),
       confusion: score(parsed.emotions?.confusion, 20),
     },
-    summary: String(parsed.summary || fallback.summary),
+    summary: parsed.summary || '读者完成了本场阅读。',
+    naturalReaction: typeof parsed.naturalReaction === 'string' ? parsed.naturalReaction : undefined,
+    highlightedQuotes: Array.isArray(parsed.highlightedQuotes)
+      ? parsed.highlightedQuotes.filter(q => typeof q === 'string' && q.trim() && input.candidateProse.includes(q)).slice(0, 2)
+      : undefined,
   }
 }
 
 // Read the live editor buffer without invoking the writer or recording a snapshot.
 export async function readDraft(input: {
+  chapterId?: string
+  projectId?: string
   prose: string
   goal: string
   secretConstraints: string[]
   targetReaderEffect: TargetReaderEffect
 }, formatProfile: FormatProfile, signal: AbortSignal) {
+  const finale = !!input.projectId && roleForChapter(input.projectId, input.chapterId) === 'finale'
   const readerState = await defaultBlindReader({
+    finale,
     acceptedProseHistory: '', previousReaderSnapshot: null, candidateProse: input.prose, formatProfile,
   }, signal)
-  const comparison = await defaultComparator({
-    readerState, goal: input.goal, secretConstraints: input.secretConstraints,
+  const args = {
+    ...(finale ? { finale, payoffChecklist: unpaidClues(input.projectId!).map(c => c.title) } : {}),
+    readerState, goal: input.goal, secretConstraints: input.secretConstraints, candidateProse: input.prose,
     targetReaderEffect: input.targetReaderEffect, attempt: 0, maxRevisions: 1,
-  }, signal)
-  return { readerState, comparison }
-}
-
-async function defaultComparator(
-  args: {
-    goal: string
-    targetReaderEffect: TargetReaderEffect
-    secretConstraints: string[]
-    readerState: ReaderState
-    attempt: number
-    maxRevisions: number
-  },
-  signal?: AbortSignal,
-): Promise<ReaderComparisonResult> {
-  const system = `你是 Writer-Reader 闭环中的「预期读者效果比对裁判」。
-比较「作者希望读者产生的反应」与「盲测读者的实际反应」，判断属于哪一种情况：
-- match：读者注意到了关键线索/怀疑，没有猜破禁止透露的秘密，且困惑度不高（<65）。
-- clue_too_weak：读者完全没注意到应埋设的伏笔或异常。
-- spoiled：读者已经猜到了禁止透露的完整真相或答案。
-- confused：读者困惑度高（>=65）或无法理解当前场景发生了什么。
-- goal_conflict：预期目标之间存在内在逻辑矛盾（例如既要求保密又要求彻底揭晓）。
-
-必须严格输出 JSON：
-{
-  "verdict": "match" | "clue_too_weak" | "spoiled" | "confused" | "goal_conflict",
-  "passed": boolean,
-  "summary": "一句简洁结论",
-  "rewriteGuidance": "若未通过，给 Writer 的具体局部修改指令（不得泄露秘密给读者）；若通过则为空字符串"
-}`
-
-  const user = `【本场目标】${args.goal}
-【希望读者注意】${(args.targetReaderEffect.shouldNotice || []).join('；') || '无特殊指定'}
-【希望读者怀疑】${(args.targetReaderEffect.shouldSuspect || []).join('；') || '无特殊指定'}
-【禁止读者此时知道】${[...(args.targetReaderEffect.mustNotKnow || []), ...args.secretConstraints].join('；') || '无'}
-【盲测读者实际反应】
-- 明确知道：${args.readerState.knownFacts.join('；') || '无'}
-- 产生怀疑：${args.readerState.suspicions.join('；') || '无'}
-- 记住线索：${args.readerState.rememberedClues.join('；') || '无'}
-- 开放问题：${args.readerState.openQuestions.join('；') || '无'}
-- 情绪：好奇=${args.readerState.emotions.curiosity} 紧张=${args.readerState.emotions.tension} 惊讶=${args.readerState.emotions.surprise} 困惑=${args.readerState.emotions.confusion}
-- 总结：${args.readerState.summary}`
-
-  const { text } = await fastJsonCompletion(system, user, { signal })
-  const parsed = parseModelJson(text) as Partial<ReaderComparisonResult>
-  const verdict = parsed.verdict
-  if (!verdict || !['match', 'clue_too_weak', 'spoiled', 'confused', 'goal_conflict'].includes(verdict))
-    throw new Error('盲测比对结果格式无效，请重试。')
-  const passed = verdict === 'match' && parsed.passed !== false
-  const exitLevel: ReaderComparisonResult['exitLevel'] = passed
-    ? 'none'
-    : verdict === 'goal_conflict' || args.attempt >= args.maxRevisions
-      ? 'exit_2_replan'
-      : 'exit_1_rewrite'
-
-  return {
-    verdict,
-    passed,
-    summary: String(parsed.summary || '完成读者反应比对。'),
-    rewriteGuidance: String(parsed.rewriteGuidance || ''),
-    exitLevel,
+    ...(input.projectId && authorContext(input.projectId, queryFactsAtTick(input.projectId))),
   }
+  const comparison = resolveComparison(await arbitrate(args, signal), args)
+  comparison.lockedClues = collectLocks(input.prose, [], input.targetReaderEffect.shouldNotice ?? [], readerState, comparison)
+  return { readerState, comparison }
 }
 
 export async function* runSuperAgentSceneStream(
@@ -338,7 +260,7 @@ export async function* runSuperAgentSceneStream(
     yield { type: 'error', message: '项目体裁已变更，请刷新后重试。' }
     return
   }
-  const maxRevisions = Math.max(0, Math.min(3, request.maxRevisions ?? 2))
+  const maxRevisions = Math.max(0, Math.min(2, Math.floor(request.maxRevisions ?? 2)))
   const modelStatus = getModelStatus()
   const writerModel = request.useStrongWriter ? getStrongModel() : modelStatus.model
   const readerModel = modelStatus.model
@@ -360,9 +282,9 @@ export async function* runSuperAgentSceneStream(
     mustNotKnow: [...new Set([...(Array.isArray(effect.mustNotKnow) ? effect.mustNotKnow : []), ...(request.targetReaderEffect?.mustNotKnow ?? [])])],
   }
   const secretConstraints = [...new Set([
-    ...(request.secretConstraints || []), ...chapterSecrets(request.projectId, chapterId),
+    ...targetReaderEffect.mustNotKnow, ...(request.secretConstraints || []), ...chapterSecrets(request.projectId, chapterId),
     ...(!beat?.chapter_id && beat ? parseJsonSafe<string[]>(beat.secret_constraints, []) : []),
-  ])]
+  ].map(s => s.trim()).filter(Boolean))]
 
   // Layer 1: Parallel Read-Only Scouting
   yield { type: 'stage', stage: 'scouting', message: 'Layer 1 并行取证：粗到细检索 + HippoRAG 多跳 + 双时序事实 + 伏笔台账...', elapsedMs: elapsed() }
@@ -381,74 +303,42 @@ export async function* runSuperAgentSceneStream(
     return
   }
   const goal = request.goal?.trim() || (chapter ? chapterGoal(chapter, beat) : beat && beatGoal(beat)) || '承接前文并推进剧情'
+  const arc = roleForChapter(request.projectId, chapterId)
+  const finale = arc === 'finale'
+  const cast = castPriority(request.projectId, [goal, request.povName, ...canWrite].join(' '), chapterId)
   const effectiveTick = storyTick ?? chapter?.story_tick ?? null
   const currentPos = chapter?.position ?? 9999
 
-  const [routed, activeFacts, clues, prevReaderRow, priorChapters] = await Promise.all([
+  const [routed, activeFacts, clues] = await Promise.all([
     coarseToFineRoute(request.projectId, `${goal} ${request.povName || chapter?.pov || ''}`, {
       currentChapterId: chapterId,
       limit: 6,
       excludeFuture: true,
     }),
     Promise.resolve(queryFactsAtTick(request.projectId, effectiveTick)),
-    Promise.resolve(
-      sql.all<{
-        id: string
-        title: string
-        stage: string
-        author_truth: string
-        target_reader_effect: string
-        misdirection_plan: string
-        notes: string
-      }>(
-        `SELECT f.id, f.title, COALESCE(m.stage, 'idea') stage, COALESCE(m.author_truth, '') author_truth,
-                COALESCE(m.target_reader_effect, '') target_reader_effect, COALESCE(m.misdirection_plan, '') misdirection_plan, f.notes
-         FROM foreshadowing f LEFT JOIN foreshadowing_meta m ON m.foreshadowing_id = f.id
-         WHERE f.project_id = ? AND f.status != 'resolved'`,
-        request.projectId,
-      ),
-    ),
-    Promise.resolve(
-      sql.get<{
-        known_facts: string
-        suspicions: string
-        misconceptions: string
-        remembered_clues: string
-        open_questions: string
-        emotions: string
-        summary: string
-      }>(
-        `SELECT known_facts, suspicions, misconceptions, remembered_clues, open_questions, emotions, summary
-         FROM reader_snapshots WHERE project_id = ? AND chapter_position <= ?
-         ORDER BY chapter_position DESC, created_at DESC LIMIT 1`,
-        request.projectId,
-        currentPos,
-      ),
-    ),
-    Promise.resolve(
-      sql.all<{ title: string; summary: string; content: string }>(
-        `SELECT title, summary, content FROM chapters WHERE project_id = ? AND position < ? ORDER BY position DESC LIMIT 2`,
-        request.projectId,
-        currentPos,
-      ),
-    ),
+    Promise.resolve(unpaidClues(request.projectId)),
   ])
 
   const alerts = scanForeshadowingHealth(request.projectId, currentPos)
-  const selectedClues = request.foreshadowingIds?.length
+  const selectedClues = endingRole(arc) ? clues : request.foreshadowingIds?.length
     ? clues.filter((c) => request.foreshadowingIds!.includes(c.id))
     : clues.slice(0, 4)
 
-  // Auto-add foreshadowing author truths to secretConstraints so Writer never spoils them unless explicitly allowed
+  // Only lift automatic secrecy at payoff. Explicit beat and author restrictions remain in force.
   for (const clue of selectedClues) {
-    if (clue.author_truth && !['paid_off', 'retro_verified'].includes(clue.stage)) {
+    if (endingRole(arc) && (finale || !clue.payoff_chapter_id || clue.payoff_chapter_id === chapterId)) continue
+    if (clue.author_truth) {
       if (!secretConstraints.includes(clue.author_truth)) secretConstraints.push(clue.author_truth)
     }
   }
 
+  const related = routed.multiHopHits.filter(hit => hit.kind !== 'foreshadowing' && cast(hit.nodeId.replace(/^entity:/, '')) >= 0)
+    .sort((a,b) => cast(b.nodeId.replace(/^entity:/, '')) - cast(a.nodeId.replace(/^entity:/, '')))
+  const evidence = routed.directHits.filter(hit => hit.sourceType !== 'foreshadowing' && cast(hit.sourceId) >= 0)
+    .sort((a,b) => cast(b.sourceId) - cast(a.sourceId))
   const scoutReport: ScoutReport = {
-    directHits: routed.directHits.length,
-    multiHopHits: routed.multiHopHits.length,
+    directHits: evidence.length,
+    multiHopHits: related.length,
     activeFacts: activeFacts.length,
     foreshadowingCount: selectedClues.length,
     alerts,
@@ -456,40 +346,39 @@ export async function* runSuperAgentSceneStream(
   }
   yield { type: 'scout_report', data: scoutReport }
 
-  const previousReaderSnapshot: ReaderState | null = prevReaderRow
-    ? {
-        knownFacts: parseJsonSafe(prevReaderRow.known_facts, []),
-        suspicions: parseJsonSafe(prevReaderRow.suspicions, []),
-        misconceptions: parseJsonSafe(prevReaderRow.misconceptions, []),
-        rememberedClues: parseJsonSafe(prevReaderRow.remembered_clues, []),
-        openQuestions: parseJsonSafe(prevReaderRow.open_questions, []),
-        emotions: parseJsonSafe(prevReaderRow.emotions, { curiosity: 50, tension: 50, surprise: 30, confusion: 20 }),
-        summary: prevReaderRow.summary,
-      }
-    : null
-
-  const acceptedProseHistory = priorChapters
-    .reverse()
-    .map((c) => `【${c.title}】\n${c.summary || c.content.slice(-1200)}`)
-    .join('\n\n')
+  const filter = writerFilter(secretConstraints, [...canWrite, ...(targetReaderEffect.shouldNotice ?? [])])
+  const projection = projectSecretsToBehavioralCues(secretConstraints)
+  projection.cues = projection.cues.map(filter)
+  const required = (targetReaderEffect.shouldNotice ?? []).filter(phrase => filter(phrase) === phrase)
+  const diagnostics: HarnessDiagnostics = {
+    projection, revisionCap: maxRevisions, readerMemory: null, lockedClues: [...required], patches: [],
+  }
+  const author = authorContext(request.projectId, activeFacts)
+  // No chapter means no proven reading boundary. Never assume the entire
+  // manuscript has already been read for an unbound beat.
+  const previous = chapter ? recentChapters(request.projectId, chapter.position) : []
+  const anchor = styleAnchor(readStyleAnchor(request.projectId), previous.at(-1)?.content ?? '')
+  const acceptedProseHistory = previous.map(c => c.content.slice(-1500)).join('\n\n')
 
   const script = isScriptFormat(formatProfile.id) ? formatProfile.id : undefined
   const writerStreamFn = options.adapters?.writerStream ?? chatCompletionStream
   const blindReaderFn = options.adapters?.blindReader ?? defaultBlindReader
-  const comparatorFn = options.adapters?.comparator ?? defaultComparator
+  const comparatorFn = options.adapters?.comparator ?? arbitrate
 
-  const writerSystem = `你是 NovelWeaver 的资深${formatProfile.label}主笔（Writer Agent）。
+  const writerSystem = filter(`你是 NovelWeaver 的资深${formatProfile.label}主笔（Writer Agent）。
 【体裁规范】
 ${formatProfile.writerDirectives.join('\n')}
 遵守以下约束，禁止引入 forbiddenDrift 中的元素：${JSON.stringify(contract)}
 
 【Writer-Reader 信息分层铁律】
 - 「可以直接写进正文」的信息用于推进动作、对话和细节。
-- 「只能暗中遵守的秘密」只能用来决定人物的微表情、停顿、回避与潜台词，**绝对禁止**在旁白或不知情角色的内心中直接说破答案！
+- 让行为提示落在视角人物可见的动作、可听的声音和对话节奏里。
 - 题材要素用于指导全书，单章无需逐项点题。正文无需引用标签。
-${script ? "按下方 JSON 契约提交本场内容。" : "- 直接输出本章正文（或标准剧本格式），不要输出“好的”“以下是正文”等元说明。"}`
+${endingContract(arc)}
+${script ? "按下方 JSON 契约提交本场内容。" : ""}`)
 
   const contextSection = [
+    payoffList(selectedClues, arc, chapterId),
     `作品：《${project.name}》（${formatProfile.label}）｜前提：${project.premise}`,
     chapter ? `当前单元：${chapter.title}（视角：${request.povName || chapter.pov || '未指定'}）` : '',
     chapter?.volume ? `【所属卷 · 作者规划，不提前揭示】${chapter.volume}：${chapter.arc.slice(0, 3000)}` : '',
@@ -498,17 +387,14 @@ ${script ? "按下方 JSON 契约提交本场内容。" : "- 直接输出本章�
     acceptedProseHistory ? `【前文章节】\n${acceptedProseHistory}` : '',
     chapter?.content.trim() && !request.replaceChapter ? `【本章已有正文末尾，接续写作，避免重复】\n${chapter.content.slice(-2400)}` : '',
     `目标字数：约 ${request.targetWords || formatProfile.defaultTargetWords} 字`,
-    activeFacts.length
-      ? `【当前时间点有效正史事实】\n${activeFacts.slice(0, 12).map((f) => `- ${f.subject}·${f.predicate}：${f.value}`).join('\n')}`
+    author.activeFacts.length
+      ? `【当前时间点有效正史事实】\n${author.activeFacts.slice(0, 12).map((f) => `- ${f.subject}·${f.predicate}：${f.value}`).join('\n')}`
       : '',
-    routed.directHits.length
-      ? `【直接证据片段】\n${routed.directHits.slice(0, 4).map((h) => `- ${h.content.slice(0, 180)}`).join('\n')}`
+    evidence.length
+      ? `【直接证据片段】\n${evidence.slice(0, 4).map((h) => `- ${h.content.slice(0, 180)}`).join('\n')}`
       : '',
-    routed.multiHopHits.length
-      ? `【HippoRAG 多跳关联线索】\n${routed.multiHopHits.slice(0, 4).map((h) => `- (${h.hops}跳) ${h.label}：${h.content.slice(0, 120)}`).join('\n')}`
-      : '',
-    selectedClues.length
-      ? `【相关伏笔台账】\n${selectedClues.map((c) => `- ${c.title}（阶段:${c.stage}）｜预期读者效果：${c.target_reader_effect || c.notes}`).join('\n')}`
+    related.length
+      ? `【HippoRAG 多跳关联线索】\n${related.slice(0, 4).map((h) => `- (${h.hops}跳) ${h.label}：${h.content.slice(0, 120)}`).join('\n')}`
       : '',
   ]
     .filter(Boolean)
@@ -518,7 +404,7 @@ ${script ? "按下方 JSON 契约提交本场内容。" : "- 直接输出本章�
   let guard: RuleGuardResult = { passed: true, issues: [] }
   let readerState: ReaderState | null = null
   let comparison: ReaderComparisonResult | null = null
-  let feedbackForRewrite = ''
+  let patch: ReturnType<typeof planPatch> | undefined
   let attempts = 0
 
   for (let attempt = 1; attempt <= maxRevisions + 1; attempt += 1) {
@@ -532,7 +418,7 @@ ${script ? "按下方 JSON 契约提交本场内容。" : "- 直接输出本章�
       elapsedMs: elapsed(),
     }
 
-    const writerUser = `${contextSection}
+    const writerUser = filter(`${contextSection}
 
 【本场目标】
 ${goal}
@@ -540,57 +426,67 @@ ${goal}
 【可以直接写进正文（CAN_WRITE）】
 ${canWrite.length ? canWrite.map((x) => `- ${x}`).join('\n') : '- 围绕本场目标展开具体动作与对话'}
 
-【只能暗中遵守、严禁直接说破的秘密（SECRET_CONSTRAINTS）】
-${secretConstraints.length ? secretConstraints.map((x) => `- ${x}`).join('\n') : '- 无额外保密项'}
+【行为导演提示】
+${projection.cues.map(cue => '- ' + cue).join('\n') || '让人物的选择推动情节。'}
 
 【希望读者读完后的状态（TARGET_READER_EFFECT）】
-- 应注意：${(targetReaderEffect.shouldNotice || []).join('；') || '自然推进剧情'}
-- 应怀疑：${(targetReaderEffect.shouldSuspect || []).join('；') || '无'}
-- 禁止猜破：${(targetReaderEffect.mustNotKnow || []).join('；') || '同保密项'}
-${feedbackForRewrite ? `\n【上一版修改指令（仅修正问题，保留已写好的部分）】\n${feedbackForRewrite}` : ''}`
+- 应注意：${required.join('；') || '自然推进剧情'}
+- 应怀疑：${finale ? '无需制造新的悬念，关注命运与伏笔落点' : (targetReaderEffect.shouldSuspect || []).join('；') || '无'}
+- 情绪：${targetReaderEffect.desiredEmotion || '自然流露'}
+${patch?.prompt ?? ''}
 
+${anchor}`)
+
+    let output = ''
     if (script) {
       const result = await writeScript(script, writerSystem, writerUser, {
         signal: options.signal, modelOverride: writerModel, writerStream: options.adapters?.writerStream,
       })
-      prose = result.text
-      yield { type: 'delta', text: prose, attempt }
+      output = result.text
+      if (!patch) yield { type: 'delta', text: output, attempt }
     } else {
-      prose = ''
       for await (const chunk of writerStreamFn(
         [
-          { role: 'system', content: writerSystem },
+          { role: 'system', content: writerSystem + (patch ? '\n本轮只返回指定的 JSON 句子补丁。' : '\n直接输出本章正文，省略元说明。') },
           { role: 'user', content: writerUser },
         ],
         { modelOverride: writerModel, signal: options.signal, maxTokens: 16000 },
       )) {
         if (chunk.type === 'reset') {
-          prose = ''
-          yield { type: 'reset' }
+          output = ''
+          if (!patch) yield { type: 'reset' }
         } else if (chunk.type === 'delta') {
-          prose += chunk.text
-          yield { type: 'delta', text: chunk.text, attempt }
-        } else if (chunk.type === 'done' && !prose) {
-          prose = chunk.text
+          output += chunk.text
+          if (!patch) yield { type: 'delta', text: chunk.text, attempt }
+        } else if (chunk.type === 'done' && !output) {
+          output = chunk.text
         }
       }
     }
 
+    if (patch) {
+      const applied = patch.apply(output)
+      prose = applied.prose
+      diagnostics.patches.push({ round: attempt - 1, targets: patch.targets, changed: applied.changed, lockedClues: diagnostics.lockedClues })
+      yield { type: 'delta', text: prose, attempt }
+    } else prose = output
     if (!prose.trim()) throw new Error('模型未生成正文，请重试。')
     // Step 4: Deterministic Rule & Leak Guard
     yield { type: 'stage', stage: 'guarding', message: 'Rule & Leak Guard 正在检查事实、体裁规范与提前泄密...', elapsedMs: elapsed() }
-    guard = runDeterministicGuard(prose, [...new Set([...secretConstraints, ...(targetReaderEffect.mustNotKnow ?? [])])], formatProfile, contract)
+    guard = runDeterministicGuard(prose, secretConstraints, formatProfile, contract)
     yield { type: 'guard', data: guard, attempt }
 
     if (!guard.passed) {
-      feedbackForRewrite = guard.issues.map((i) => `- [${i.type}] ${i.message}`).join('\n')
-      if (attempt <= maxRevisions) continue
+      const guidance = '用人物的停顿、动作或周围声响替换直白解释。'
+      if (attempt <= maxRevisions) {
+        const flags = guard.issues.flatMap(issue => issue.excerpt ? [issue.excerpt] : [])
+        patch = planPatch(prose, flags, diagnostics.lockedClues, guidance, script, true)
+        continue
+      }
       comparison = {
-        verdict: 'spoiled',
-        passed: false,
-        summary: '多次重写后仍未通过规则与防泄密硬检，建议调整本场任务或拆分信息揭示节奏。',
-        rewriteGuidance: feedbackForRewrite,
-        exitLevel: 'exit_2_replan',
+        verdict: 'spoiled', passed: false, arbiterClass: 'true_violation', lockedClues: diagnostics.lockedClues,
+        summary: '未通过防泄密硬检。', rationale: '正文仍直接透露了受保护的信息。',
+        rewriteGuidance: '请作者调整揭示顺序或拆分本场目标。', exitLevel: 'exit_2_replan',
       }
       break
     }
@@ -610,33 +506,31 @@ ${feedbackForRewrite ? `\n【上一版修改指令（仅修正问题，保留已
 
     // Step 5: Physically Isolated Blind Reader Simulation
     yield { type: 'stage', stage: 'reader_sim', message: 'Blind Reader（物理隔离 · 仅读正文）正在模拟首次阅读反应...', elapsedMs: elapsed() }
-    readerState = await blindReaderFn(
-      {
-        acceptedProseHistory,
-        previousReaderSnapshot,
-        candidateProse: prose,
-        formatProfile,
-      },
-      options.signal,
-    )
+    // The editor can reorder or delete the target while generation streams.
+    // Never use an old, higher reading boundary in that case.
+    const livePosition = chapterId && sql.get<{ position: number }>(
+      'SELECT position FROM chapters WHERE project_id=? AND id=?', request.projectId, chapterId)
+    const boundary = chapter && livePosition ? Math.min(chapter.position, livePosition.position) : -1
+    const memory = buildReaderMemory(request.projectId, boundary, prose, request.replaceChapter ? undefined : chapterId)
+    diagnostics.readerMemory = memory.stats
+    readerState = await blindReaderFn({ ...memory.input, ...(finale && { finale }), candidateProse: prose, formatProfile }, options.signal)
 
-    // Step 6: Compare Expected vs Actual Reader Reaction
-    yield { type: 'stage', stage: 'comparing', message: '正在比对预期读者反应与盲测实际反应...', elapsedMs: elapsed() }
-    comparison = await comparatorFn(
-      {
-        goal,
-        targetReaderEffect,
-        secretConstraints,
-        readerState,
-        attempt,
-        maxRevisions,
-      },
-      options.signal,
-    )
+    yield { type: 'stage', stage: 'comparing', message: '正在对照正史、角色认知与读者的第一印象…', elapsedMs: elapsed() }
+    const args: ArbiterInput = {
+      goal, targetReaderEffect, secretConstraints, readerState, attempt, maxRevisions, canWrite,
+      ...author, candidateProse: prose,
+      ...(finale && { finale, payoffChecklist: selectedClues.map(c => c.title + ' · ' + (c.author_truth || c.notes).slice(0, 300)) }),
+    }
+    comparison = resolveComparison(await comparatorFn(args, options.signal), args)
+    diagnostics.lockedClues = collectLocks(prose, diagnostics.lockedClues, required, readerState, comparison)
+      .filter(phrase => filter(phrase) === phrase)
+    comparison.lockedClues = diagnostics.lockedClues
     yield { type: 'reader', data: { readerState, comparison }, attempt }
 
-    if (!request.strictReader || comparison.passed || comparison.exitLevel === 'exit_2_replan') break
-    feedbackForRewrite = `盲测读者反馈（${comparison.verdict}）：${comparison.summary}\n定向修改建议：${comparison.rewriteGuidance}`
+    if (!request.strictReader || comparison.passed || attempt > maxRevisions ||
+      comparison.exitLevel === 'exit_2_replan' && !request.replaceChapter) break
+    patch = planPatch(prose, comparison.flaggedSentences ?? [], diagnostics.lockedClues,
+      comparison.rewriteGuidance || '在标记句中补清动作与因果。', script)
   }
 
   const exitLevel = comparison?.exitLevel ?? (guard.passed ? 'none' : 'exit_2_replan')
@@ -658,6 +552,7 @@ ${feedbackForRewrite ? `\n【上一版修改指令（仅修正问题，保留已
       writerModel,
       readerModel,
       scoutReport,
+      diagnostics,
       guard,
       readerState,
       comparison,
@@ -668,6 +563,9 @@ ${feedbackForRewrite ? `\n【上一版修改指令（仅修正问题，保留已
 }
 
 export interface CommitSceneInput {
+  needsReview?: boolean
+  beatVersions?: Record<string,string>
+  expectedOutline?: string
   formatType?: FormatType
   baseRevision?: number
   projectId: string
@@ -736,6 +634,17 @@ export function commitSceneResult(input: CommitSceneInput) {
       if (!ch) throw Object.assign(new Error('章节不存在或不属于当前项目。'), { status: 404 })
       if (input.baseRevision !== undefined && !matchesProseRevision(ch, input.baseRevision))
         throw Object.assign(new Error('章节已修改，请刷新后再采纳。'), { status: 409 })
+      if (input.expectedOutline !== undefined) {
+        const outline = sql.get<{ content: string }>('SELECT content FROM chapter_outlines WHERE chapter_id=?',ch.id)
+        if ((outline?.content ?? '') !== input.expectedOutline)
+          throw Object.assign(new Error('细纲已变化，请核对草稿后再采纳。'),{ status:409 })
+      }
+      const versions = input.beatVersions
+      if (versions) {
+        const linked = sql.all<{ id: string; updated_at: string }>('SELECT id,updated_at FROM story_beats WHERE project_id=? AND chapter_id=?',input.projectId,ch.id)
+        if (linked.length !== Object.keys(versions).length || linked.some(b => versions[b.id] !== b.updated_at))
+          throw Object.assign(new Error('节拍约束已变化，请核对草稿后再采纳。'),{ status:409 })
+      }
       chapterPosition = ch.position
       const nextContent = input.mode === 'replace' || !ch.content.trim()
         ? input.prose
@@ -743,6 +652,8 @@ export function commitSceneResult(input: CommitSceneInput) {
       saveChapterHistory({ ...ch, project_id: input.projectId })
       sql.run("UPDATE chapters SET content=?, summary='', content_hash=?, analyzed_hash='', updated_at=? WHERE id=?",
         nextContent, contentHash(nextContent), stamp, ch.id)
+      if (input.needsReview) sql.run("UPDATE chapters SET status='needs_review' WHERE id=?", ch.id)
+      else sql.run("UPDATE chapters SET status='draft' WHERE id=? AND status='needs_review'",ch.id)
       sql.run('UPDATE projects SET updated_at=? WHERE id=?', stamp, input.projectId)
       rebuildChapterMemory(input.projectId, ch.id, ch.title, nextContent, '')
       const refreshed = sql.get<{ revision: number }>('SELECT revision FROM chapters WHERE id = ?', ch.id)
@@ -750,7 +661,7 @@ export function commitSceneResult(input: CommitSceneInput) {
       updatedChapterId = ch.id
     }
 
-    if (input.readerState) insertReaderSnapshot(input.projectId, updatedChapterId, input.beatId,
+    if (!input.needsReview && input.readerState) insertReaderSnapshot(input.projectId, updatedChapterId, input.beatId,
       chapterPosition, chapterRevision, input.readerState, stamp)
 
     for (const upd of input.foreshadowingUpdates || []) {
@@ -788,13 +699,17 @@ export function commitSceneResult(input: CommitSceneInput) {
       }
     }
 
-    if (input.beatId) {
+    if (input.needsReview) {
+      sql.run("UPDATE story_beats SET status='conflict',updated_at=? WHERE project_id=? AND chapter_id=?",stamp,input.projectId,updatedChapterId)
+    } else if (input.beatVersions) {
+      sql.run("UPDATE story_beats SET status='done',updated_at=? WHERE project_id=? AND chapter_id=?",stamp,input.projectId,updatedChapterId)
+    } else if (input.beatId) {
       sql.run("UPDATE story_beats SET status = 'done', chapter_id=COALESCE(chapter_id,?), updated_at = ? WHERE id = ?", input.chapterId ?? null, stamp, input.beatId)
     }
   })()
 
   // Non-blocking Sleep Consolidation
-  if (updatedChapterId) {
+  if (updatedChapterId && !input.needsReview) {
     const summaryHint = input.readerState?.summary || input.prose.slice(0, 120)
     setImmediate(() => {
       try {

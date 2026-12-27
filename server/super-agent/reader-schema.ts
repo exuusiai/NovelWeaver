@@ -13,4 +13,6 @@ export const readerSchema = z.object({
     confusion: z.number(),
   }),
   summary: z.string(),
+  naturalReaction: z.string().optional(),
+  highlightedQuotes: z.array(z.string()).optional(),
 })

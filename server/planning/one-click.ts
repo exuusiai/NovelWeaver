@@ -1,3 +1,5 @@
+import { castPriority } from '../core/characters.ts'
+import { finalePlan } from '../../shared/planning.ts'
 import { readPolicy } from './planning-policy.ts'
 import { blueprintSummary } from '../../shared/formats.ts'
 import { excerpt } from '../core/excerpt.ts'
@@ -26,7 +28,7 @@ const beat = z.object({
 const world = z.object({ entities: z.array(entity).min(2).max(20) })
 const sequence = z.object({ beats: z.array(beat).min(1).max(15) })
 const starter = z.object({
-  title: name, premise: text, ...world.shape,
+  title: name, premise: text, ending: text.optional(), ...world.shape,
   plotlines: z.array(z.object({ name, summary: text })).min(1).max(10),
   ...sequence.shape,
   foreshadowing: z.array(z.object({ title: name, authorTruth: text, targetReaderEffect: text })).min(1).max(10),
@@ -97,6 +99,7 @@ function offlineDraft(profile: FormatProfile, contract: GenreContract, idea: str
   const choices = ['接取任务，解锁名单', '玩家选项：履约，好感 +1；援助他人，声望 +1', '按好感解锁同伴对白', '分支汇合，按声望跳转至下一任务']
   return {
     title: topic, premise, plotlines, foreshadowing,
+    ending: `${actor}把${resource}交给名单上最后一个人。同伴拿出那张划去了自己名字的纸，两人终于说清迟到的承诺，一同踏上归途。`,
     entities: [
       { type: 'character', name: scope === 'world' ? '同行者' : actor, summary: `在「${topic}」中面对${stakes}。` },
       { type: 'world', name: survival ? '避难所配给' : '选择的限制', summary: premise },
@@ -130,19 +133,20 @@ export async function oneClick(projectId: string, scope: Scope, input: z.infer<t
     'SELECT id,name,summary FROM plotlines WHERE project_id=? ORDER BY created_at LIMIT 24', projectId)
   const recent = sql.all<{ title: string; goal: string; turn: string }>(
     'SELECT title,goal,turn FROM story_beats WHERE project_id=? ORDER BY order_index DESC LIMIT 8', projectId)
-  const entities = sql.all<{ name: string; summary: string; type: string }>(
-    "SELECT name,summary,type FROM entities WHERE project_id=? AND canon_status!='deprecated' ORDER BY updated_at DESC LIMIT 30", projectId)
+  const cast = castPriority(projectId, input.prompt)
+  const entities = sql.all<{ id: string; name: string; summary: string; type: string }>(
+    "SELECT id,name,summary,type FROM entities WHERE project_id=? AND canon_status!='deprecated' ORDER BY updated_at DESC", projectId).filter(e => cast(e.id) >= 0).sort((a,b) => cast(b.id) - cast(a.id))
   const idea = input.prompt || String(project.premise) || input.reference.slice(0, 220) || String(project.name)
   const contract = buildGenreContract(profile.id, String(project.genre).slice(0, 400), [project.premise, input.prompt || idea].join(' '))
   const offline = process.env.NOVELWEAVER_OFFLINE === '1' || !getModelStatus().configured
-  const source: 'offline' | 'deepseek-flash' = offline ? 'offline' : 'deepseek-flash'
+  const source = offline ? 'offline' : getModelStatus().model
   let result: Partial<Starter> = {}
   if (offline) result = offlineDraft(profile, contract, idea, scope,
     entities.find(e => e.type === 'character')?.name, lines[0]?.name, recent[0]?.title)
   else {
     const schema = scope === 'bootstrap' ? starter : scope === 'beats' ? sequence : world
     const task = {
-      bootstrap: '尊重作者的预计规模 plannedStructure，构思书名和核心命题，设计主线和人物支线（含转折与结局方向）、人物与世界规则、开篇节拍，按照 planningPolicy 的密度和阶段规划伏笔。每条剧情线至少分配一个节拍。',
+      bootstrap: '尊重作者的预计规模 plannedStructure，构思书名和核心命题，设计主线和人物支线（含转折与结局方向）、人物与世界规则、开篇节拍，按照 planningPolicy 的密度和阶段规划伏笔。每条剧情线至少分配一个节拍。' + finalePlan + '用 ending 字段写出终卷的具体结局，开篇节拍不提前揭底。',
       beats: '承接已有事件追加新节拍，plotline 使用已有剧情线名称，若没有剧情线则统一使用「主线」。',
       world: '补充新角色和地点、道具或世界规则，避免与已有名称重复。',
     }[scope]
@@ -165,7 +169,7 @@ ${JSON.stringify(z.toJSONSchema(schema))}`
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const response = await fastJsonCompletion(system, prompt + repair, {
-          signal, modelOverride: 'deepseek-flash', maxTokens: scope === 'bootstrap' ? 16000 : 12000, timeoutMs: 120000,
+          signal, maxTokens: scope === 'bootstrap' ? 16000 : 12000, timeoutMs: 120000,
         })
         result = schema.parse(normalize(parseModelJson(response.text)))
         if (result.entities && (!result.entities.some(e => e.type === 'character') || !result.entities.some(e => e.type !== 'character')))
@@ -213,12 +217,13 @@ ${JSON.stringify(z.toJSONSchema(schema))}`
       }
     }
     if (scope === 'bootstrap') {
-      sql.run('UPDATE projects SET name=?, premise=? WHERE id=?', input.suggestTitle && source === 'deepseek-flash' ? result.title : project.name, result.premise, projectId)
+      sql.run('UPDATE projects SET name=?, premise=? WHERE id=?', input.suggestTitle && !offline ? result.title : project.name, result.premise, projectId)
       // Preserve any outline written while initialization was running.
       if (scale && !sql.get('SELECT 1 FROM story_outlines WHERE project_id=?', projectId)) {
         const outline = [scale, result.premise, '## 故事线',
           ...result.plotlines!.map(line => '### ' + line.name + '\n' + line.summary),
           '## 开篇节拍', ...result.beats!.map(b => '- ' + [b.title, b.goal, b.conflict, b.turn].join(' · ')),
+          ...(result.ending ? ['## 终卷与终章', result.ending] : []),
         ].join('\n\n')
         sql.run('INSERT INTO story_outlines VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
           sql.id(), projectId, '故事线初纲', outline, 1, null, 'current', '项目初始化', stamp, stamp)
@@ -236,7 +241,7 @@ ${JSON.stringify(z.toJSONSchema(schema))}`
       const newLines = scope === 'bootstrap' ? result.plotlines : lines.length ? [] : [{ name: '主线', summary: '' }]
       newLines?.forEach((line, i) => {
         const id = sql.id()
-        sql.run("INSERT INTO plotlines VALUES (?,?,?,?,?,?,'active',?)", id, projectId, line.name, i ? 'sub' : 'main', line.summary, ['#1b5e43','#aa5a35','#496982','#8a6b38'][i % 4], stamp)
+        sql.run("INSERT INTO plotlines (id,project_id,name,type,summary,color,status,created_at) VALUES (?,?,?,?,?,?,'active',?)", id, projectId, line.name, i ? 'sub' : 'main', line.summary, ['#1b5e43','#aa5a35','#496982','#8a6b38'][i % 4], stamp)
         lineIds.set(line.name, id)
         ids.plotlines.push(id)
       })

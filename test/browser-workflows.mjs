@@ -13,7 +13,8 @@ import { build } from 'vite'
 const { chromium } = createRequire(import.meta.url)('playwright')
 Object.assign(process.env, {
   AI_API_KEY: 'mock',
-  AI_MODEL: 'deepseek-chat',
+  AI_PROTOCOL: 'openai-chat', AI_KEYLESS: '0', AI_EXTRA_HEADERS: '{}',
+  AI_MODEL: 'writer-test',
   AI_BASE_URL: 'https://deepseek.test/v1',
   AI_STRONG_MODEL: '',
   AI_EMBEDDING_MODEL: '',
@@ -24,6 +25,9 @@ Object.assign(process.env, {
 })
 
 const splitCalls = []
+const queuedRanges = []
+let resumeQueue
+const queueGate = new Promise(resolve => { resumeQueue = resolve })
 const guideText = '来自远方的信件打开了新的谜团。'.repeat(8)
 let attempts = 0
 let inFlight
@@ -31,16 +35,27 @@ let releaseReader
 const readerGate = new Promise(resolve => { releaseReader = resolve })
 let reading = false
 let draftReaderPrompt, comparisonPrompt
+let recoveryTest
 let modelCalls = 0
 let pauseStream = true
 let streamSignal, analysisGate
 globalThis.fetch = async (url, init) => {
-  if (url === 'https://deepseek.test/v1/models') return Response.json({ data: [{ id: 'deepseek-flash' }] })
+  if (url.startsWith('https://protocol.test/')) {
+    const preset = new URL(url).pathname.split('/')[1]
+    const id = 'test-' + preset
+    if (url.endsWith('/models')) return Response.json(preset === 'gemini' ? { models: [{ name: 'models/' + id }] } : { data: [{ id }] })
+    if (preset === 'gemini') return Response.json({ candidates: [{ content: { parts: [{ text: 'OK' }] }, finishReason: 'STOP' }] })
+    if (preset === 'anthropic') return Response.json({ content: [{ type: 'text', text: 'OK' }], stop_reason: 'end_turn' })
+    if (preset === 'responses') return Response.json({ output_text: 'OK', status: 'completed' })
+    return Response.json({ choices: [{ message: { content: 'OK' } }] })
+  }
+  if (url === 'https://deepseek.test/v1/models') return Response.json({ data: [{ id: 'writer-test' }] })
   assert.equal(url, 'https://deepseek.test/v1/chat/completions')
   modelCalls++
   const body = JSON.parse(init.body)
   const prompt = body.messages.at(-1).content
-  assert.equal(body.model, 'deepseek-flash')
+  assert.equal(body.model, 'writer-test')
+  if (prompt === 'Connection test.') return Response.json({ choices: [{ message: { content: 'OK' } }] })
   if (analysisGate && prompt.includes('通读以下文稿片段')) await analysisGate
   if (body.messages[0].content.includes('只写供作者审阅')) {
     return Response.json({ choices: [{ message: { content: guideText } }] })
@@ -52,6 +67,12 @@ globalThis.fetch = async (url, init) => {
       })),
     }) } }] })
   }
+  if (recoveryTest && body.messages[0].content.includes('提纲修复 Planner')) {
+    recoveryTest.plans.push(JSON.parse(prompt))
+    const content = JSON.stringify({ detailedOutline:'查看印记的颜色',summary:'放大邮戳，保留悬念',beats:[] })
+    return Response.json({ choices:[{ message:{ content } }] })
+  }
+  if (recoveryTest && body.stream && prompt.includes('ConWriter')) recoveryTest.patches++
   if (body.stream && pauseStream) {
     pauseStream = false
     streamSignal = init.signal
@@ -74,15 +95,29 @@ globalThis.fetch = async (url, init) => {
     draftReaderPrompt = prompt
     value = prompt.includes('雾港钟楼')
       ? { summary: '老周为什么躲着她？', rememberedClues: ['缺角钥匙'], suspicions: ['我猜她会回钟楼。'], emotions: { curiosity: 92 } }
-      : { summary: '读者注意到了海潮。', emotions: { confusion: 10 } }
+      : { summary: '读者注意到了海潮。', naturalReaction: '潮退了，我有点替船上的人着急。', highlightedQuotes: ['小船搁浅'], emotions: { confusion: 10 } }
   } else if (body.messages[0].content.includes('预期读者效果比对裁判')) {
     comparisonPrompt = prompt
-    value = { verdict: 'match', passed: true, summary: '读者检验完成' }
+    if (recoveryTest && ![4,11].includes(++recoveryTest.comparisons)) {
+      const content = JSON.stringify({ verdict:'clue_too_weak',passed:false,summary:'颜色不清',arbiterClass:'true_violation',rewriteGuidance:'突出线索' })
+      return Response.json({ choices:[{ message:{ content } }] })
+    }
+    value = { verdict: 'match', passed: true, summary: '读者检验完成', arbiterClass: 'compatible_addition', rationale: '细节与正史相容。' }
   } else if (prompt.includes('将全书总大纲拆分为分卷细纲')) {
     splitCalls.push('book')
     value = { volumes: [{ title: '回环', summary: '林雾收到未来的信' }, { title: '潮汐', summary: '寻访落款人' }], plotlines: [{ name: '收信', type: 'main', events: [{ title: '收到未来的信' }] }] }
   } else if (prompt.includes('仅拆分指定卷')) {
     const second = prompt.includes('寻访落款人')
+    if (prompt.includes('排队测试')) {
+      const [, first, last] = prompt.match(/本卷第 (\d+) 至第 (\d+) 章/)
+      queuedRanges.push([second, Number(first), Number(last)])
+      if (!second && first === '1') await queueGate
+      const length = second ? 12 : first === '1' ? 7 : 3
+      value = { chapters: Array.from({ length }, (_, i) => ({
+        title: (second ? '潮汐' : '回环') + (Number(first) + i), scenes: ['夜雨'], plotlineNames: ['收信'],
+      })) }
+      return Response.json({ choices: [{ message: { content: JSON.stringify(value) } }] })
+    }
     splitCalls.push(second ? '潮汐' : '回环')
     if (splitCalls.length === 2) assert(prompt.includes('潮水退去时收到未来的信'))
     value = { chapters: [{ title: second ? '远行' : '神秘信封', plotlineNames: ['收信'], secretConstraints: ['信使身份'], scenes: [{ title: second ? '出港' : '夜雨' }] }] }
@@ -153,7 +188,7 @@ try {
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
       const problems = await page.evaluate(() => {
         const bad = []
-        for (const group of document.querySelectorAll('.page-container:not([hidden]),.topbar,.top-actions,.plot-page,.pipeline-row,.modal[open],.modal[open] footer,.guide-suggestion,.outline-workbench > header,.storyline-studio,.format-switcher-head,.review-hero,.analysis-hero,.import-zone,.settings-actions,.graph-toolbar,.launcher,.button-row')) {
+        for (const group of document.querySelectorAll('.page-container:not([hidden]),.topbar,.top-actions,.plot-page,.pipeline-row,.modal[open],.modal[open] footer,.entity-selection-bar,.guide-suggestion,.outline-workbench > header,.storyline-studio,.format-switcher-head,.review-hero,.analysis-hero,.import-zone,.settings-actions,.graph-toolbar,.launcher,.button-row')) {
           if (!group.clientWidth) continue
           if (group.scrollWidth > group.clientWidth + 2) bad.push([group.className, 'overflow', group.scrollWidth - group.clientWidth])
           const buttons = [...group.querySelectorAll(':scope > button')].map(el => el.getBoundingClientRect()).filter(r => r.height && r.width)
@@ -182,7 +217,7 @@ try {
   await click('新手引导')
   await click('去首页试试')
   console.log('PASS first-run onboarding, skip, reopen and jump')
-  await wait('DeepSeek-V4.1-Flash · 1214 已配置')
+  await wait('writer-test 已配置')
   await checkDesktop('home')
   const screenshot = async name => {
     if (process.env.NW_SCREENSHOTS) await page.screenshot({ path: process.env.NW_SCREENSHOTS + '/' + name + '.png' })
@@ -694,8 +729,11 @@ try {
   console.log('PASS background SSE, pause, edit, regenerate and unread indicator')
   await wait('普通读者「小陈」读后感')
   assert.equal(await page.locator('.sa-diagnostics[open]').count(), 0)
+  await page.locator('.sa-reader-card').getByText('潮退了，我有点替船上的人着急。', { exact: true }).waitFor()
   await page.locator('.sa-reader-card summary').click()
   await wait('读者检验完成')
+  for (const text of ['兼容增补', '细节与正史相容。', '行为投影', 'ConWriter 锁定线索词', '小船搁浅', '逐句修补 ≤ 2 轮', '读者记忆', 'FTS 召回'])
+    await page.locator('.sa-diagnostics').getByText(text, { exact: false }).first().waitFor()
   await wait('读者快照已补入记忆')
   assert.equal(await page.locator('.sa-emo-row').count(), 4)
   await page.locator('.sa-reader-card').scrollIntoViewIfNeeded()
@@ -762,6 +800,18 @@ try {
     await modal.waitFor({state:'hidden'})
   }
   assert.equal(await page.getByText(/AI 补全|一键生成并写入设定/).count(), 0)
+  const bibleNav = page.locator('.sidebar a[href="/bible"]')
+  await click('一键更新百科情报')
+  await go('记忆')
+  await bibleNav.locator('.activity-spinner').waitFor()
+  await bibleNav.locator('.activity-dot').waitFor()
+  await go('世界百科')
+  await wait('章最新正文')
+  const syncedCalls = modelCalls
+  await click('一键更新百科情报')
+  await wait('所有章节情报已是最新')
+  assert.equal(modelCalls, syncedCalls)
+  console.log('PASS incremental World Bible background refresh and no-op')
   await go('记忆')
   await page.locator('.memory-query textarea').waitFor()
   assert.equal(await page.locator('.memory-query textarea').inputValue(), '')
@@ -782,7 +832,10 @@ try {
   await page.locator('.memory-query textarea').fill('海潮')
   await click('检索')
   await wait('海潮退去')
-  await page.locator('aside.sidebar a[href="/review"]').click()
+  const hubNav = page.locator('aside.sidebar a[aria-label="分析与审查"]')
+  assert.equal(await hubNav.count(), 1)
+  await go('分析与审查')
+  await click('一致性审查')
   await page.waitForURL('**/review')
   await click('重新运行审查')
   await click('AI 预审')
@@ -790,7 +843,12 @@ try {
   await checkDesktop('review')
   await click('一键采纳建议')
   await wait('已按 AI 建议')
-  await go('分析')
+  await click('正文解析与抽取')
+  await page.waitForURL(base + '/review?tab=analysis')
+  await click('增量解析')
+  await wait('所有章节情报已是最新')
+  await page.goto(base + '/analysis')
+  await page.waitForURL(base + '/review?tab=analysis')
   await click('独立二次分析')
   await wait('复核完成')
   await checkDesktop('analysis')
@@ -833,23 +891,29 @@ try {
     await route.fulfill({ response })
   }, { times: 1 })
   await page.route('**/scene-stream', async route => { await chapterGate; await route.continue() }, { times: 1 })
-  await go('分析')
+  await go('分析与审查')
+  await click('正文解析与抽取')
   await click('开始完整分析')
   await wait('后台任务正在推进')
-  await go('审查')
+  await click('一致性审查')
   await click('重新运行审查')
   await go('卷章写作')
   await click('一键写本章')
   await go('记忆')
-  const analysisNav = page.locator('.sidebar a[href="/analysis"]')
-  const reviewNav = page.locator('.sidebar a[href="/review"]')
-  for (const link of [storyNav, analysisNav, reviewNav, writeNav]) await link.locator('.activity-spinner').waitFor()
-  for (const [link, release] of [[reviewNav, releaseReview], [analysisNav, releaseAnalysis], [writeNav, releaseChapter]]) {
+  for (const link of [storyNav, hubNav, writeNav]) await link.locator('.activity-spinner').waitFor()
+  releaseReview()
+  await page.locator('.page-container[hidden] .review-hero').getByText('重新运行审查').waitFor({ state: 'attached' })
+  await hubNav.locator('.activity-spinner').waitFor()
+  for (const [link, release] of [[hubNav, releaseAnalysis], [writeNav, releaseChapter]]) {
     release()
     await link.locator('.activity-dot').waitFor()
     await storyNav.locator('.activity-spinner').waitFor()
   }
-  console.log('PASS four concurrent page jobs with separate spinners and unread markers')
+  await go('分析与审查')
+  await page.locator('.page-container:not([hidden]) .hub-tabs .activity-dot').waitFor()
+  await click('正文解析与抽取')
+  await hubNav.locator('.activity-dot').waitFor({ state: 'detached' })
+  console.log('PASS four concurrent jobs with combined sidebar and per-tab unread markers')
   releaseBook()
   await storyNav.locator('.activity-dot').waitFor()
   await go('大纲与故事线')
@@ -1203,7 +1267,7 @@ try {
   await click('工作台 · 深度掌控')
   await page.locator('.sidebar nav').waitFor()
   await settled()
-  assert.equal(await page.locator('.sidebar nav a').count(), 9)
+  assert.equal(await page.locator('.sidebar nav a').count(), 8)
   assert(!await ribbon.isVisible())
   await click('轻聊态 · 极简心流')
   await settled()
@@ -1246,6 +1310,301 @@ try {
   await page.waitForURL(base + '/')
   await settled()
   console.log('PASS live draft reader isolation, onboarding, density retention, zero-token radar and targeted range')
+  const queueProject = await (await page.request.post(base + '/api/projects', { data: {
+    name: '排队测试', wordGoal: 60000, planningPolicy: { plannedVolumes: 2 },
+  } })).json()
+  await page.request.post(base + '/api/projects/' + queueProject.id + '/outlines',
+    { data: { status: 'current', content: '海边的信件' } })
+  await page.evaluate(id => {
+    localStorage.setItem('novelweaver.project', id)
+    localStorage.setItem('novelweaver:density', 'work')
+  }, queueProject.id)
+  await page.goto(base + '/storyline')
+  await click('一键拆分为分卷细纲')
+  await wait('已写入 2 卷')
+  const arcs = page.locator('.volume-branch')
+  await arcs.nth(1).locator('summary').click()
+  await click('拆分本卷逐章细纲', arcs.first())
+  await click('拆分本卷逐章细纲', arcs.nth(1))
+  await wait('排队中，待前一卷完成')
+  await click('取消排队', arcs.nth(1))
+  await click('拆分本卷逐章细纲', arcs.nth(1))
+  assert.deepEqual(queuedRanges, [[false, 1, 10]])
+  resumeQueue()
+  await arcs.nth(1).getByText('已完成', { exact: true }).waitFor()
+  assert.deepEqual(queuedRanges, [[false, 1, 10], [false, 8, 10], [true, 1, 10]])
+  assert.equal(sql.get('SELECT COUNT(*) n FROM chapters WHERE project_id=?', queueProject.id).n, 20)
+  assert.equal(await arcs.nth(1).getByText('全书总高潮', { exact: true }).count(), 2)
+  assert.equal(await arcs.nth(1).getByText('全书大结局', { exact: true }).count(), 1)
+  assert.equal(await arcs.first().getByText('卷末收束', { exact: true }).count(), 1)
+  await click('事件时间轴')
+  await click('微调收信')
+  await modal.getByText('收到未来的信').waitFor()
+  await modal.evaluate(el => Promise.all(el.getAnimations().map(a => a.finished)))
+  assert((await modal.boundingBox()).width > 900)
+  assert((await modal.locator('textarea').boundingBox()).height >= 220)
+  await page.setViewportSize({ width: 390, height: 844 })
+  assert(await modal.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.querySelector('.modal-body').scrollWidth <= el.clientWidth + 1))
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await modal.getByLabel('剧情线名称').fill('取消的改名')
+  await page.keyboard.press('Escape')
+  await click('微调收信')
+  await modal.waitFor()
+  await page.mouse.click(5, 100)
+  await modal.waitFor({ state: 'hidden' })
+  await click('微调收信')
+  await modal.getByLabel('剧情线名称').fill('潮汐来信')
+  await modal.getByLabel('剧情线描述').fill('追寻信使留下的邮戳。')
+  await modal.getByLabel('优先级').selectOption('high')
+  await modal.getByLabel('类型').selectOption('mystery')
+  await modal.getByLabel('状态').selectOption('paused')
+  await click('保存微调', modal)
+  await modal.waitFor({ state: 'hidden' })
+  await click('伏笔台账与故事线')
+  await click('微调潮汐来信')
+  assert.equal(await modal.getByLabel('剧情线描述').inputValue(), '追寻信使留下的邮戳。')
+  assert.equal(await modal.getByLabel('优先级').inputValue(), 'high')
+  assert.equal(await modal.getByLabel('状态').inputValue(), 'paused')
+  assert.equal(await modal.getByLabel('类型').inputValue(), 'mystery')
+  await click('关闭', modal)
+  console.log('PASS ordered volume queue, cancellation, short and long batches, plotline modal on both surfaces')
+  const lastChapter = sql.get('SELECT id FROM chapters WHERE project_id=? ORDER BY position DESC LIMIT 1', queueProject.id)
+  await page.goto(base + '/write?chapterId=' + lastChapter.id)
+  await page.locator('.chapter-stats').getByText('全书大结局').waitFor()
+  assert.equal(await page.locator('.chapter-rail-list').getByText('全书总高潮').count(), 2)
+  console.log('PASS ending badges in the outline and studio')
+  // A fresh book keeps this exercise independent of other archive fixtures.
+  const castBook = await (await page.request.post(base + '/api/projects', { data: { name: '人物分层' } })).json()
+  const castRoot = base + '/api/projects/' + castBook.id
+  const person = async (name, aliases = []) => (await page.request.post(castRoot + '/entities', {
+    data: { type: 'character', name, data: { aliases } },
+  })).json()
+  const rain = await person('周雨桐')
+  const mother = await person('周雨桐母亲', ['周雨桐'])
+  const actual = await person('林北', ['北风'])
+  await person('北风')
+  await person('小钟', ['钟小姐'])
+  await person('钟小姐')
+  await person('星子', ['阿星'])
+  await person('阿星')
+  await person('小乔')
+  await page.request.post(castRoot + '/chapters', { data: { title: '渡口', content: '小乔指了指码头。' } })
+  await page.evaluate(id => localStorage.setItem('novelweaver.project', id), castBook.id)
+  await page.goto(base + '/bible')
+  await wait('3 组疑似重复人物')
+  await page.locator('.type-tabs button').filter({ hasText: '人物' }).click()
+  await click('龙套 / NPC')
+  await page.locator('.npc-row').filter({ hasText: '小乔' }).click()
+  await click('升格为主角')
+  await page.locator('.npc-row').filter({ hasText: '小乔' }).waitFor({ state: 'hidden' })
+  await click('主要角色', page.locator('.tier-filters'))
+  assert.equal(await page.locator('.entity-list button').count(), 1)
+  await click('降为 NPC')
+  await page.locator('.entity-list button').waitFor({ state: 'hidden' })
+  await click('全部', page.locator('.tier-filters'))
+  await page.locator('.duplicate-banner').click()
+  const groups = modal.locator('.batch-review article')
+  await groups.first().waitFor()
+  assert.equal(await groups.count(), 3)
+  assert(!(await modal.innerText()).includes('周雨桐母亲'))
+  await groups.filter({ hasText: '阿星' }).getByRole('button').click()
+  await modal.getByText('阿星', { exact: false }).first().waitFor({ state: 'hidden' })
+  const north = groups.filter({ hasText: '林北' })
+  await north.locator('select').selectOption(actual.id)
+  await north.getByRole('checkbox').check()
+  await click('全选', modal)
+  assert.equal(await groups.locator('input:checked').count(), 2)
+  await click('取消全选', modal)
+  assert.equal(await groups.locator('input:checked').count(), 0)
+  assert(await modal.getByRole('button', { name: '批量合并已选（0 组）' }).isDisabled())
+  await click('全选', modal)
+  assert.equal(await north.locator('select').inputValue(), actual.id)
+  await checkDesktop('batch merges')
+  await click('批量合并已选（2 组）', modal)
+  await wait('已合并 2 组')
+  assert(sql.get('SELECT id FROM entities WHERE id=?', actual.id))
+  assert.equal(await modal.locator('.edit-history article').count(), 2)
+  await click('撤销', modal)
+  await groups.first().waitFor()
+  await page.keyboard.press('Escape')
+  await page.reload()
+  await wait('1 组疑似重复人物')
+  await click('实体纠错')
+  await click('合并别名', modal)
+  await modal.getByLabel('保留为').selectOption(rain.id)
+  await modal.getByLabel('合并此条目').selectOption(mother.id)
+  await click('确认合并', modal)
+  await modal.waitFor({ state: 'hidden' })
+  assert(!sql.get('SELECT id FROM entities WHERE id=?', mother.id))
+  await click('实体纠错')
+  await click('撤销', modal)
+  await wait('已撤销修订')
+  assert(sql.get('SELECT id FROM entities WHERE id=?', mother.id))
+  await page.keyboard.press('Escape')
+  await click('实体纠错')
+  await modal.getByLabel('新规范名称').fill('小雨桐')
+  await click('确认重命名', modal)
+  await modal.waitFor({ state: 'hidden' })
+  await click('实体纠错')
+  await click('拆分实体', modal)
+  await modal.getByLabel('拆出的新实体名称').fill('周同学')
+  await click('确认拆分', modal)
+  await modal.waitFor({ state: 'hidden' })
+  await wait('周同学')
+  console.log('PASS batch review, persisted dismissal, canonical choice, undo, manual merge, rename, split and NPC tiers')
+
+  // Dedicated project for semantics, so the original correction workflows
+  // exercise their own unchanged alias groups and history.
+  const auditBook = await (await page.request.post(base + '/api/projects', { data: { name: '整理与恢复' } })).json()
+  const auditRoot = base + '/api/projects/' + auditBook.id
+  const addFixture = async (path,data) => {
+    const response = await page.request.post(auditRoot + path,{ data })
+    assert(response.ok())
+    return response.json()
+  }
+  for (const name of ['顾准','顾准公司','顾准办公室','顾准的旧照片','顾准的助理','马经理'])
+    await addFixture('/entities',{ name,type:'character',data: /助理|经理/.test(name) ? { tier:'main' } : {} })
+  // Reproduce 31 reclassifications, 6 merges and 76 tier changes with synthetic cards.
+  for (let i = 1; i <= 28; i++) await addFixture('/entities', { name: i + '号地块', type: 'character' })
+  for (let i = 1; i <= 6; i++) {
+    const alias = '信使' + i
+    await addFixture('/entities', { name: alias, type: 'character' })
+    await addFixture('/entities', { name: '邮差' + i, type: 'character',
+      data: i === 1 ? { aliases: [alias] } : { fullName: alias } })
+  }
+  for (let i = 1; i <= 74; i++) await addFixture('/entities', { name: '旅客' + i, type: 'character', data: { tier: 'main' } })
+  await page.evaluate(id => localStorage.setItem('novelweaver.project',id),auditBook.id)
+  await page.goto(base + '/bible')
+  await click('一键语义整理')
+  await modal.getByText(/顾准公司.*势力/).waitFor()
+  const auditRows = modal.locator('.semantic-audit article')
+  const photoLink = auditRows.filter({ hasText:'顾准的旧照片' }).getByLabel(/添加候选关系/)
+  const checkSelection = async (selected, total, overall) => {
+    assert.equal(await auditRows.count(), total)
+    assert.equal(await auditRows.locator('label:first-child input:checked').count(), selected)
+    assert.equal(await modal.locator('.entity-selection-bar span').innerText(), `已选 ${selected} / ${total}`)
+    assert.equal(await modal.getByRole('button', { name: `应用已选整理（${overall} 项）` }).isEnabled(), overall > 0)
+  }
+  await checkSelection(31, 31, 34)
+  await click('取消当前页全选', modal)
+  await checkSelection(0, 31, 3)
+  await click('全选当前页', modal)
+  await checkSelection(31, 31, 34)
+  await photoLink.check()
+  await click('重复合并（6）', modal)
+  await checkSelection(1, 6, 34)
+  await click('全部全选', modal)
+  await checkSelection(6, 6, 113)
+  await click('角色层级校准（76）', modal)
+  await checkSelection(76, 76, 113)
+  await click('清空全部', modal)
+  await checkSelection(0, 76, 0)
+  await click('全选当前页', modal)
+  await checkSelection(76, 76, 76)
+  await click('全选高置信 (≥90%)', modal)
+  await checkSelection(2, 76, 34)
+  await click('重复合并（6）', modal)
+  await checkSelection(1, 6, 34)
+  await click('跨类归位（31）', modal)
+  await checkSelection(31, 31, 34)
+  assert.equal(await modal.locator('.audit-link input:checked').count(), 0)
+  await photoLink.check()
+  await click('角色层级校准（76）',modal)
+  await modal.getByText(/马经理.*NPC/).waitFor()
+  await modal.getByText(/顾准的助理.*NPC/).waitFor()
+  await checkDesktop('semantic audit')
+  await click('应用已选整理（34 项）',modal)
+  await wait('已整理 34 项')
+  const auditCards = () => sql.all('SELECT name,type,data FROM entities WHERE project_id=?',auditBook.id)
+  assert.equal(auditCards().length, 119)
+  assert.equal(auditCards().filter(c => c.type === 'location').length, 29)
+  for (const [name,type] of [['顾准公司','faction'],['顾准办公室','location'],['顾准的旧照片','item']])
+    assert.equal(auditCards().find(c => c.name === name).type,type)
+  assert.equal(auditCards().filter(c => JSON.parse(c.data).tier === 'npc').length,2)
+  assert.equal(sql.all('SELECT id FROM relations WHERE project_id=?',auditBook.id).length,1)
+  await click('撤销本次整理',modal)
+  await wait('已撤销本次整理')
+  assert.equal(auditCards().length, 120)
+  assert(auditCards().every(c => c.type === 'character'))
+  assert.equal(auditCards().filter(c => JSON.parse(c.data).tier === 'main').length,76)
+  assert.equal(sql.all('SELECT id FROM relations WHERE project_id=?',auditBook.id).length,0)
+  await click('完成',modal)
+  console.log('PASS 113-item semantic audit, tab and global selection, high-confidence reset, owner link and atomic undo')
+
+  const recoveryChapters = []
+  for (const title of ['自动重写','作者提示','稍后审阅','手动精修']) {
+    recoveryChapters.push(await addFixture('/chapters',{ title,detailedOutline:'找出邮戳异常' }))
+  }
+  recoveryTest = { comparisons:0,plans:[],patches:0 }
+  await page.goto(base + '/storyline')
+  await click('一键生成全书正文')
+  await modal.getByLabel(/双视角完整模式/).check()
+  assert(await modal.getByLabel(/自动修复提纲/).isChecked())
+  const repairCard = page.locator('.book-recovery')
+  let releasePlanner
+  const plannerGate = new Promise(resolve => { releasePlanner = resolve })
+  await page.route('**/repair-outline', async route => { await plannerGate; await route.continue() },{ times:1 })
+  await click('确认生成 4 章',modal)
+  await wait('正在自动修复本章提纲并重写')
+  releasePlanner()
+  await wait('《作者提示》已暂停')
+  assert.equal(recoveryTest.patches,6)
+  const persisted = i => sql.get('SELECT content,status FROM chapters WHERE id=?',recoveryChapters[i].id)
+  assert(persisted(0).content)
+  assert(!persisted(1).content)
+  await page.reload()
+  await wait('《作者提示》已暂停')
+  await checkDesktop('book recovery')
+  for (const text of ['线索过弱','颜色不清','我有点替船上的人着急','放大邮戳','已保留草稿']) assert((await repairCard.innerText()).includes(text),text)
+  await repairCard.getByLabel('修复意见').fill('票根上补一行日期')
+  await click('🔧 再次 AI 自动修复提纲并重写本章',repairCard)
+  await wait('《稍后审阅》已暂停')
+  assert.equal(recoveryTest.plans[2].feedback.userHint,'票根上补一行日期')
+  assert(persisted(1).content)
+  await click('⚠️ 暂存当前草稿并标记待审，继续下一章',repairCard)
+  await wait('《手动精修》已暂停')
+  assert.equal(persisted(2).status,'needs_review')
+  assert(persisted(2).content)
+  await click('✍️ 去写作台手动精修本章',repairCard)
+  await page.waitForURL('**/write?chapterId=' + recoveryChapters[3].id)
+  await wait('待审草稿')
+  assert.equal(await page.locator('.chapter-title-input').inputValue(),'手动精修')
+  assert.equal(persisted(3).status,'needs_review')
+  assert(persisted(3).content)
+  assert.equal(recoveryTest.plans.length,5)
+  const flaggedSaved = page.waitForResponse(res => res.url().endsWith('/chapters/' + recoveryChapters[3].id) && res.request().method() === 'PATCH')
+  await click('标记已审')
+  assert((await flaggedSaved).ok())
+  assert.equal(persisted(3).status,'revised')
+  recoveryTest = null
+  console.log('PASS ConWriter, automatic planner retry, recovery after reload, author retry, flag-and-continue and studio handoff')
+
+
+  setRuntimeConfig({ baseUrl: '', model: '', apiKey: '', protocol: 'openai-chat' })
+  await go('设置')
+  await wait('请选择任意 API 协议并填入你的密钥')
+  const form = page.locator('.model-settings-grid')
+  for (const [preset, protocol] of [['openai','openai-chat'],['responses','openai-responses'],['anthropic','anthropic'],['gemini','gemini']]) {
+    await form.getByLabel('API 服务商').selectOption(preset)
+    assert.equal(await form.getByLabel('API 协议类型').inputValue(), protocol)
+    const url = form.locator('input[placeholder="https://example.com/v1"]')
+    assert((await url.inputValue()).startsWith('https://'))
+    await url.fill('https://protocol.test/' + preset + (preset === 'gemini' ? '/v1beta' : '/v1'))
+    await form.locator('.secret-input input').fill('local-test-key')
+    await form.getByLabel('强模型').fill('editor')
+    await click('拉取列表', form)
+    await click('test-' + preset, form)
+    await click('保存并测试', form)
+    await wait('test-' + preset + ' 已连接')
+    const status = await (await page.request.get(base + '/api/model')).json()
+    assert.equal(status.protocol, protocol)
+    assert.equal(status.strongModel, 'editor')
+    assert(!JSON.stringify(status).includes('local-test-key'))
+  }
+  await click('清除临时密钥')
+  await wait('当前使用本地规则模式')
+  console.log('PASS neutral settings, presets, editable URLs, model lists and generation probes for all protocols')
+  await page.goto(base)
   await page.route('**/api/projects', route => route.fulfill({ json: [] }))
   await page.reload()
   await wait('创建后，作品会保存在这里')

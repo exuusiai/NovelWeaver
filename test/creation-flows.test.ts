@@ -59,10 +59,10 @@ it('keeps a completed commit on pause and sends the full blind review snapshot',
   expect(run.onStart).toHaveBeenCalledTimes(1)
 })
 
-it.each([true, false])('stops before saving failed or incomplete checks (fast=%s)', async skipReader => {
+it.each([true, false])('stops before saving failed or incomplete checks with automatic repair disabled (fast=%s)', async skipReader => {
   const request = vi.fn(async () => events({ type: 'done', result: { ...result, guard: { passed: !skipReader } } }))
   vi.stubGlobal('fetch', request)
-  await expect(writeBook({ ...options(), skipReader })).rejects.toThrow(/未通过/)
+  await expect(writeBook({ ...options(), skipReader, autoRepair: false })).rejects.toThrow(/未通过/)
   expect(request).toHaveBeenCalledTimes(1)
 })
 

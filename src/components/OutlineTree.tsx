@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import { arcBadges, chapterArcRoles } from '../../shared/planning'
+import { useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Edit3, Plus, Save } from 'lucide-react'
 import { patch, post } from '../api'
@@ -19,6 +20,9 @@ function boundaries(beat: StoryBeat) {
   ].filter(([, value]) => value)
 }
 
+const splitLabels = { idle: '', running: '拆分中…', queued: '排队中，待前一卷完成', done: '已完成', failed: '拆分失败，可重试' }
+export type SplitState = keyof typeof splitLabels
+
 interface Props {
   volumes: Volume[]
   chapters: OutlineChapter[]
@@ -26,19 +30,22 @@ interface Props {
   lines: Plotline[]
   projectId: string
   busy: boolean
-  pending: string
+  queueing: boolean
+  splits: Record<string, SplitState>
+  cancelQueued: (id: string) => void
   refresh: () => Promise<void>
-  split: (id: string) => Promise<void>
+  split: (id: string) => void
   editing: boolean
   setEditing: (editing: boolean) => void
 }
 
-export function OutlineTree({ volumes, chapters, beats, lines, projectId, busy, pending, refresh, split, editing, setEditing }: Props) {
+export function OutlineTree({ volumes, chapters, beats, lines, projectId, busy, queueing, splits, cancelQueued, refresh, split, editing, setEditing }: Props) {
+  const roles = useMemo(() => chapterArcRoles(volumes, chapters), [volumes, chapters])
   const navigate = useNavigate()
   const [draft, setDraft] = useState<{ id: string; title: string; text: string }>()
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
   const close = () => { setDraft(undefined); setEditing(false) }
-  const disabled = busy || editing
+  const disabled = busy || queueing || editing
   const editor = (item?: Volume | OutlineChapter) => {
     const isVolume = !item || 'order_index' in item
     const text = !item ? '' : isVolume ? item.summary : item.detailed_outline
@@ -70,11 +77,12 @@ export function OutlineTree({ volumes, chapters, beats, lines, projectId, busy, 
   }
 
   const chapterCard = (chapter: OutlineChapter) => {
+    const badge = arcBadges[roles.get(chapter.id)!]
     const linked = beats.filter(b => b.chapter_id === chapter.id)
     const params = new URLSearchParams({ chapterId: chapter.id })
     if (linked[0]) params.set('beatId', linked[0].id)
     return <article className="chapter-leaf" key={chapter.id}>
-      <header><h4>{chapter.title}</h4><small>{chapter.word_count.toLocaleString()} 字</small>
+      <header><h4>{chapter.title}</h4>{badge && <Badge tone={roles.get(chapter.id) === 'finale' ? 'teal' : 'amber'}>{badge}</Badge>}<small>{chapter.word_count.toLocaleString()} 字</small>
         <Button variant="secondary" disabled={disabled} onClick={() => navigate('/write?' + params)}>进入写作台写本章 →</Button>
       </header>
       {editor(chapter)}
@@ -101,6 +109,7 @@ export function OutlineTree({ volumes, chapters, beats, lines, projectId, busy, 
     {draft?.id === '' && editor()}
     {volumes.map((volume, i) => {
       const children = chapters.filter(c => c.volume_id === volume.id)
+      const state = splits[volume.id] ?? 'idle'
       const open = expanded[volume.id] ?? i === 0
       const editingHere = draft && (draft.id === volume.id || children.some(c => c.id === draft.id))
       return <details className="volume-branch" key={volume.id} open={open}
@@ -108,13 +117,16 @@ export function OutlineTree({ volumes, chapters, beats, lines, projectId, busy, 
           const next = e.currentTarget.open
           if (next !== open) setExpanded(prev => ({ ...prev, [volume.id]: next }))
         }}>
-        <summary onClick={e => { if (editingHere) e.preventDefault() }}><strong>{volume.title}</strong><span>{children.length} 章 · {volume.character_count.toLocaleString()} 字</span></summary>
+        <summary onClick={e => { if (editingHere) e.preventDefault() }}><strong>{volume.title}</strong>{i === volumes.length - 1 && <Badge tone="teal">终卷</Badge>}<span>{children.length} 章 · {volume.character_count.toLocaleString()} 字</span>
+          {state !== 'idle' && <small role="status" className={'split-status ' + state}>{splitLabels[state]}</small>}
+        </summary>
         {open && <div className="arc-content">
           {editor(volume)}
           <header><span className="level-number">03</span><h3>逐章细纲</h3>
-            <Button disabled={disabled} onClick={() => split(volume.id)}>
-              {pending === volume.id ? '正在拆分本卷…' : '拆分本卷逐章细纲'}
-            </Button>
+            {state === 'queued' ? <Button variant="secondary" onClick={() => cancelQueued(volume.id)}>取消排队</Button>
+              : <Button disabled={busy || editing || state === 'running'} onClick={() => split(volume.id)}>
+                {state === 'running' ? '正在拆分本卷…' : '拆分本卷逐章细纲'}
+              </Button>}
           </header>
           {children.length ? children.map(chapterCard) : <p className="arc-empty">拆分后，逐章细纲和对应节拍会写入本卷。</p>}
         </div>}

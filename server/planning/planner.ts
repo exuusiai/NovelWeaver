@@ -1,3 +1,4 @@
+import { finalePlan } from '../../shared/planning.ts'
 import type { PlanningPolicy } from '../../shared/planning.ts'
 import { chapterSubject } from '../../shared/formats.ts'
 import { excerpt } from '../core/excerpt.ts'
@@ -62,7 +63,7 @@ function normalizeChapter(value: unknown) {
   const scenes = Array.isArray(row.scenes) && row.scenes.length ? row.scenes
     : typeof summary === 'string' && summary.trim() ? [summary] : []
   return {
-    ...row, title: row.title ?? row.chapterTitle ?? row.name, summary,
+    ...row, purpose: row.purpose ?? row.goal, title: row.title ?? row.chapterTitle ?? row.name, summary,
     chapterId: row.chapterId || undefined, beatId: row.beatId || undefined,
     targetWords: row.targetWords ?? row.target_words, pov: row.pov ?? '',
     scenes: scenes.map(scene => {
@@ -283,6 +284,7 @@ export async function splitBook(input: BookContext) {
   })
   return parseStructured(schema, `${bookContext(input)}
 把大纲拆成完整目录。将全书总大纲拆分为分卷细纲。只输出分卷和剧情线，禁止生成章节列表、场景或逐章细纲。按原文顺序覆盖全部卷直到结局，${regroup ? '按新卷数重新分配旧大纲的全部情节，卷标可变更' : '保留原卷标和标题'}，忽略倒计时等备注。原文卷标：${headings.join('、') || '未标明'}。小说按卷、剧本按幕、游戏按主线章。每卷用一两句话概括目标、冲突和卷末落点。${policy ? `按规划规则严格拆为 ${policy.plannedVolumes} 卷，每卷 chapterCount 为 ${policy.plannedChaptersPerVolume}，每章 ${policy.targetWordsPerChapter} 字，覆盖目标 ${policy.wordGoal} 字。按指定密度和阶段安排伏笔，分配跨卷推进与回收，末卷才收束全书。旧大纲篇幅与规则冲突时以规划规则为准。` : '仅原文明示章数时附整数 chapterCount。'}
+${finalePlan}在终卷 summary 中明确交代冲突如何解决、伏笔如何兑现、主要人物最终去向。
 复用已有剧情线，简述脉络，只列关键转折。只返回 JSON：
 {"volumes":[{"title":"卷名","summary":"本卷细纲"}],"plotlines":[{"name":"剧情线名","type":"main","summary":"脉络","events":[{"title":"事件","summary":"变化","phase":"卷名"}]}]}`, input.signal, 'volumes', row => ({
     plotlines: row.plotlines,
@@ -295,7 +297,7 @@ export async function splitBook(input: BookContext) {
   }), Math.min(16000, Math.max(4096, (policy?.plannedVolumes ?? headings.length) * 256)))
 }
 
-type VolumeInput = { title: string; summary: string; chapterCount?: number; source?: string }
+type VolumeInput = { finalVolume?: boolean; title: string; summary: string; chapterCount?: number; source?: string; previousVolumeExit?: string }
 type ExistingChapter = { id: string; title: string }
 
 type VolumeTarget = { item: VolumeInput; previous?: { chapters: ExistingChapter[]; beats: PlanBeat[] } }
@@ -307,13 +309,13 @@ export async function splitVolumePlans(input: BookContext, targets: VolumeTarget
   for (let i = 0; i < targets.length; i += 2) {
     signal.throwIfAborted()
     // Promise.all preserves book order even when the second volume finishes first.
-    const batch = await Promise.all(targets.slice(i, i + 2).map(async ({ item, previous }) => {
+    const batch = await Promise.all(targets.slice(i, i + 2).map(async ({ item, previous }, j) => {
       try {
-        return await splitVolume({ ...input, signal }, item, previous?.chapters ?? [], previous?.beats ?? [])
+        return await splitVolume({ ...input, signal }, { ...item, finalVolume: i + j === targets.length - 1 }, previous?.chapters ?? [], previous?.beats ?? [])
       } catch (error) {
         signal.throwIfAborted()
         controller.abort()
-        throw Object.assign(new Error('《' + item.title + '》拆分失败，全书未写入。' + (error as Error).message), { status: 502 })
+        throw Object.assign(new Error('《' + item.title + '》拆分失败。' + (error as Error).message), { status: 502 })
       }
     }))
     details.push(...batch)
@@ -328,28 +330,38 @@ export async function splitVolume(input: BookContext, volume: VolumeInput, chapt
     const section = input.planningPolicy && sections.length !== input.planningPolicy.plannedVolumes ? undefined : sections.find(s => sameVolume(s.heading, volume.title))
     if (section) volume = { ...volume, source: section.body, chapterCount: volume.chapterCount ?? (section.count || undefined) }
   }
+  if (volume.finalVolume === undefined) {
+    const sections = outlineSections(input.outline)
+    volume = { ...volume, finalVolume: sections.length
+      ? sameVolume(sections.at(-1)!.heading, volume.title) : input.planningPolicy?.plannedVolumes === 1 }
+  }
   const count = plannedCount ?? volume.chapterCount
   if (!count) return chapterBatch(input, volume, chapters, beats, 0)
   volume = { ...volume, chapterCount: count }
   const all: z.infer<typeof plannedChapters> = []
-  let limit = 15
+  let limit = 10
   while (all.length < count) {
-    const offset = all.length
-    const size = Math.min(limit, count - offset)
-    try {
-      const part = await chapterBatch(input, volume, chapters.slice(offset, offset + size), beats.slice(offset, offset + size),
-        offset, size, all.map(c => c.title), all.at(-1)?.exitState)
-      all.push(...part.chapters)
-    } catch (error) {
-      if (size === 1 || (error as { code?: string }).code !== 'MODEL_OUTPUT_TRUNCATED') throw error
-      limit = Math.ceil(size / 2)
+    const end = Math.min(all.length + limit, count)
+    for (let attempt = 0; all.length < end; attempt++) {
+      const offset = all.length
+      if (attempt > 2) throw Object.assign(new Error(
+        `已补写两次，仍缺本卷第 ${offset + 1} 至第 ${end} 章。`), { status: 502 })
+      try {
+        const part = await chapterBatch(input, volume, chapters.slice(offset, end), beats.slice(offset, end),
+          offset, end - offset, all.map(c => c.title), all.at(-1)?.exitState)
+        all.push(...part.chapters)
+      } catch (error) {
+        if (end - offset === 1 || (error as { code?: string }).code !== 'MODEL_OUTPUT_TRUNCATED') throw error
+        limit = Math.ceil((end - offset) / 2)
+        break // restart at the first missing chapter with a smaller window
+      }
     }
   }
   return { chapters: all }
 }
 
 function chapterBatch(input: BookContext, volume: VolumeInput, chapters: ExistingChapter[], beats: PlanBeat[],
-  offset: number, size?: number, previous?: string[], previousExit?: string) {
+  offset: number, size?: number, previous?: string[], previousExit = offset === 0 ? volume.previousVolumeExit : undefined) {
   const scope = {
     source: volume.source && excerpt(volume.source, 16000),
     previous: previous?.map(title => title.slice(0, 100)), previousExit: previousExit && excerpt(previousExit, 600), total: volume.chapterCount,
@@ -357,13 +369,23 @@ function chapterBatch(input: BookContext, volume: VolumeInput, chapters: Existin
     chapters: chapters.slice(0, 80).map(c => ({ chapterId: c.id, title: c.title.slice(0, 100) })),
     beats: beats.slice(0, 80).map(b => ({ beatId: b.id, chapterId: b.chapter_id, title: b.title.slice(0, 100) })),
   }
-  const schema = size ? chapterPlan.refine(plan => plan.chapters.length === size,
-    { message: '本批必须完整返回 ' + size + ' 章' }) : chapterPlan
   const range = size ? '本次只列本卷第 ' + (offset + 1) + ' 至第 ' + (offset + size) + ' 章，共 ' + size + ' 章，不重复前批。'
     : '按顺序列出本卷全部章节。'
-  return parseStructured(schema, `${bookContext(input, false)}
+  const total = volume.chapterCount
+  const last = !size || !total || offset + size === total
+  const climax = volume.finalVolume && total && size
+    ? [total - 2, total - 1].filter(n => n > offset && n <= offset + size) : []
+  const direction = [
+    volume.finalVolume ? '本卷为终卷，收束主线，回收核心伏笔。' : '本卷非终卷。',
+    climax.length ? '第 ' + climax.join('、') + ' 章是全书总高潮，核心冲突进入决断。' : '',
+    !last ? '本批未到卷末，不能提前收束。' : volume.finalVolume
+      ? (total ? '第 ' + total + ' 章' : '本卷最后一章') + '必须写成全书大结局。' + finalePlan +
+        '在终章 purpose、场景和 exitState 写明实际结局，已到期的真相放入 canWrite，禁止再列为 mustNotKnow 或 secretConstraints。'
+      : '本卷最后一章完成卷末高潮收束，给后续卷留出空间。',
+  ].join('')
+  return parseStructured(chapterPlan, `${bookContext(input, false)}
 仅拆分指定卷的逐章细纲：${JSON.stringify(scope)}
-以本卷细纲为准，${range}剧本按场、游戏按任务。按 planningPolicy 的密度和阶段安排伏笔。承接前批退出状态，按本批在全卷中的位置推进，不能提前收束。已有章节和节拍保留原名并分别带上原 chapterId、beatId，各用一次；新章省略 ID，标题不带编号。每章绑定剧情线，给出具体场景和信息边界，秘密只能放在保密字段。精简字段，返回完整 JSON：
+以本卷细纲为准，${range}剧本按场、游戏按任务。按 planningPolicy 的密度和阶段安排伏笔。承接前卷或前批退出状态，按本批在全卷中的位置推进。${direction}已有章节和节拍保留原名并分别带上原 chapterId、beatId，各用一次；新章省略 ID，标题不带编号。每章绑定剧情线，给出具体场景和信息边界，尚未到揭示时机的秘密只能放在保密字段。精简字段，返回完整 JSON：
 {"chapters":[{"title":"章名","summary":"状态变化","pov":"视角","targetWords":${input.planningPolicy?.targetWordsPerChapter ?? 3000},"purpose":"职责","entryState":"进入状态","scenes":[{"title":"场景","objective":"目标","obstacle":"阻力","information":"可见信息","turn":"转折"}],"exitState":"退出状态","continuity":[],"plotlineNames":["剧情线名"],"canWrite":[],"secretConstraints":[],"targetReaderEffect":{"shouldNotice":[],"mustNotKnow":[]}}]}`, input.signal, 'chapters', row => {
     let group = row
     if (Array.isArray(row.volumes)) {
@@ -372,7 +394,7 @@ function chapterBatch(input: BookContext, volume: VolumeInput, chapters: Existin
       const title = group.title ?? group.volumeTitle ?? group.name
       if (typeof title !== 'string' || !sameVolume(title, volume.title)) throw new Error('缺少指定卷 ' + volume.title)
     }
-    const chapters = Array.isArray(group.chapters) ? group.chapters.map(record) : []
+    const chapters = Array.isArray(group.chapters) ? group.chapters.slice(0, size).map(record) : []
     if (chapters.some(c => c.volumeTitle && !sameVolume(String(c.volumeTitle), volume.title)) ||
         new Set(chapters.map(c => c.volumeIndex).filter(i => i != null)).size > 1)
       throw new Error('请只返回指定卷的章节')

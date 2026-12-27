@@ -314,7 +314,7 @@ export async function assembleContext(projectId: string, prompt: string, chapter
   const scope = options.scope ?? (chapterId ? 'upto' : 'full')
   const chapter = chapterId ? sql.get<{ title: string; content: string; pov: string; summary: string; story_tick: number | null }>('SELECT title,content,pov,summary,story_tick FROM chapters WHERE id=? AND project_id=?', chapterId, projectId) : undefined
   const identities = chapter ? sql.all<{ id: string }>("SELECT id FROM entities WHERE project_id=? AND type='character' AND name=?", projectId, chapter.pov) : []
-  const selection = await selectSettings(projectId, prompt, { chapterId, audience: scope === 'full' ? 'author' : 'character', holderId: identities.length === 1 ? identities[0].id : undefined, storyTick: chapter?.story_tick ?? undefined })
+  const selection = await selectSettings(projectId, [prompt, options.content, options.outline].filter(Boolean).join("\n"), { chapterId, audience: scope === 'full' ? 'author' : 'character', holderId: identities.length === 1 ? identities[0].id : undefined, storyTick: chapter?.story_tick ?? undefined })
   const make = (id: string, kind: string, label: string, text: string, priority: number) => ({ id, kind, label, text, priority, tokens: estimateTokens(text), reason: 'explicit_context', evidenceIds: [] as string[] })
   if (scope === 'full') {
     const macro = buildMacroMemory(projectId)

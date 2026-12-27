@@ -1,3 +1,4 @@
+import { castPriority } from '../core/characters.ts'
 import { sql } from '../core/db.ts'
 import { readPolicy } from '../planning/planning-policy.ts'
 import { estimateTokens, searchMemory, type SearchHit } from './memory.ts'
@@ -36,6 +37,7 @@ export async function selectSettings(projectId: string, query: string, view: Vis
   const items: SelectionItem[] = []
   const excluded: Selection['excluded'] = []
   const evidence: Evidence[] = []
+  const cast = castPriority(projectId, query, view.chapterId)
   const hits = await searchMemory(projectId, query, 100, view.chapterId, {
     excludeFuture: view.audience !== 'author' && Boolean(view.chapterId),
     lexicalOnly: process.env.NOVELWEAVER_OFFLINE === '1',
@@ -131,6 +133,10 @@ export async function selectSettings(projectId: string, query: string, view: Vis
       projectId,
     )
     for (const row of rows) {
+      if (spec.kind === 'entity' && cast(row.id) < 0) {
+        excluded.push({ id: row.id, kind: spec.kind, reason: 'npc_outside_scene' })
+        continue
+      }
       // Relations require both endpoint cards to pass the same scope predicate.
       if (spec.kind === 'relation') {
         const relation = sql.get<{ from_entity_id: string; to_entity_id: string }>(
@@ -138,7 +144,7 @@ export async function selectSettings(projectId: string, query: string, view: Vis
           row.id,
         )!
         if (
-          [relation.from_entity_id, relation.to_entity_id].some((id) => visibilityReason(projectId, 'entity', id, view))
+          [relation.from_entity_id, relation.to_entity_id].some((id) => cast(id) < 0 || visibilityReason(projectId, 'entity', id, view))
         ) {
           excluded.push({ id: row.id, kind: spec.kind, reason: 'endpoint_scope' })
           continue
@@ -155,7 +161,7 @@ export async function selectSettings(projectId: string, query: string, view: Vis
       const text = recordText(projectId, spec.kind, row.id) || ''
       if (spec.kind === 'relation') row.label = text.split('：')[0]
       const relevant = query.includes(row.label) || text.includes(query)
-      add(spec.kind, row.id, row.label, text, spec.priority + (relevant ? 15 : 0), row.chapterId)
+      add(spec.kind, row.id, row.label, text, spec.priority + (spec.kind === 'entity' ? cast(row.id) : 0) + (relevant ? 15 : 0), row.chapterId)
     }
   }
   for (const hit of hits) {
@@ -205,7 +211,7 @@ export function planningLine(value: string, limit: number) {
 
 // Unlike retrieval, planning reads only structured metadata. Never fall back to
 // chapter content, memory chunks or generated excerpts for a missing summary.
-export function packPlanningContext(projectId: string, view: Visibility, selection: Selection, budget: number) {
+export function packPlanningContext(projectId: string, view: Visibility, selection: Selection, budget: number, goal = '') {
   const author = view.audience === 'author'
   const add = (kind: string, id: string, label: string, text: string, priority: number) => {
     selection.items.push({ kind, id, label, text, priority, tokens: estimateTokens(text),
@@ -223,9 +229,10 @@ export function packPlanningContext(projectId: string, view: Visibility, selecti
     lines.forEach((line, index) => add('plotline', line.id, '活跃剧情线',
       `【剧情线】${planningLine(line.name, 24)}：${planningLine(line.summary, 80)}`, 850 - index))
   }
+  const cast = castPriority(projectId, goal, view.chapterId)
   const entities = sql.all<{ id: string; name: string; summary: string; source_chapter_id: string | null }>(
     `SELECT id,name,summary,source_chapter_id FROM entities WHERE project_id=? AND canon_status='canon'
-     ORDER BY confidence DESC,type='character' DESC,updated_at DESC,id LIMIT 40`, projectId)
+     ORDER BY confidence DESC,type='character' DESC,updated_at DESC,id`, projectId).filter(e => cast(e.id) >= 0).sort((a,b) => cast(b.id) - cast(a.id))
   let count = 0
   for (const entity of entities) {
     if (visibilityReason(projectId, 'entity', entity.id, view, entity.source_chapter_id)) continue

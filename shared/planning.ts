@@ -55,3 +55,35 @@ export function ledgerIndex(policy: PlanningPolicy, stage: string, resolved: boo
   const rank = keys.mystery.indexOf(stage)
   return Math.max(0, stages.filter(key => keys.mystery.indexOf(key) <= rank).length - 1)
 }
+
+export type ChapterArcRole = 'opening' | 'volume_opening' | 'development' | 'volume_finale' | 'climax' | 'finale'
+export const arcBadges: Partial<Record<ChapterArcRole, string>> = {
+  volume_finale: '卷末收束', climax: '全书总高潮', finale: '全书大结局',
+}
+
+// Zero-based positions in the full directory. Ending roles take precedence in short volumes.
+export function chapterArcRole(volumeIndex: number, volumeCount: number, chapterIndex: number, chapterCount: number): ChapterArcRole {
+  const remaining = chapterCount - chapterIndex
+  const lastVolume = volumeIndex === volumeCount - 1
+  if (lastVolume && remaining === 1) return 'finale'
+  if (lastVolume && (remaining === 2 || remaining === 3)) return 'climax'
+  if (remaining === 1) return 'volume_finale'
+  if (chapterIndex === 0) return volumeIndex === 0 ? 'opening' : 'volume_opening'
+  return 'development'
+}
+
+export function chapterArcRoles(volumes: { id: string; order_index: number }[],
+  chapters: { id: string; position: number; volume_id?: string | null }[]) {
+  const groups = new Map([...volumes].sort((a,b) => a.order_index - b.order_index || a.id.localeCompare(b.id))
+    .map(v => [v.id, [] as string[]]))
+  for (const c of [...chapters].sort((a,b) => a.position - b.position || a.id.localeCompare(b.id))) {
+    const key = c.volume_id ?? ''
+    if (!groups.has(key)) groups.set(key, [])
+    groups.get(key)!.push(c.id)
+  }
+  const roles = new Map<string, ChapterArcRole>()
+  ;[...groups.values()].forEach((ids, v) => ids.forEach((id, i) => roles.set(id, chapterArcRole(v, groups.size, i, ids.length))))
+  return roles
+}
+
+export const finalePlan = '明确标记最后一卷为终卷，收束主线、回收核心伏笔、交代终局。终卷倒数第 2–3 章安排全书总高潮。最后一章必须是全书大结局，解决核心冲突，回应开篇命题，交代主要人物命运与情感归宿，写出落幕余韵。禁止以悬念、断章或新谜团结束全书。'

@@ -1,3 +1,4 @@
+import { PlotlineDraft } from '../components/PlotlineDraft'
 import { ledgerIndex, ledgerKeys, planningPolicy } from '../../shared/planning'
 import { useActivity } from '../activity-context'
 import { longFormat } from '../../shared/formats'
@@ -11,7 +12,7 @@ import {
 } from 'lucide-react'
 import { api, patch, post, remove, reportError } from '../api'
 import { useProject } from '../project-context'
-import type { Chapter, FormatProfile, Entity, ForeshadowingV2, Plotline, StoryBeat } from '../types'
+import type { Chapter, FormatProfile, Entity, ForeshadowingV2, Plotline, StoryEvent, StoryBeat } from '../types'
 import { Badge, Button, EmptyState, Field, Input, LoadingState, Modal, Textarea, tooltip } from '../components/ui'
 
 function parseJsonList(raw: string): string[] {
@@ -30,6 +31,7 @@ export function StorylineStudio() {
   const labels = policy.foreshadowingStages
   const navigate = useNavigate()
   const [formats, setFormats] = useState<FormatProfile[]>([])
+  const [events, setEvents] = useState<StoryEvent[]>([])
   const [plotlines, setPlotlines] = useState<Plotline[]>([])
   const [chapters, setChapters] = useState<Pick<Chapter, 'id' | 'position' | 'title'>[]>([])
   const [beats, setBeats] = useState<StoryBeat[]>([])
@@ -73,7 +75,7 @@ export function StorylineStudio() {
     if (!projectId) return
     const [fmtRes, plRes, chRes, beatRes, clueRes, entityRes] = await Promise.all([
       api<{ formats: FormatProfile[] }>('/api/v2/formats'),
-      api<{ plotlines: Plotline[] }>(`/api/projects/${projectId}/plot`),
+      api<{ plotlines: Plotline[]; events: StoryEvent[] }>(`/api/projects/${projectId}/plot`),
       api<typeof chapters>(`/api/projects/${projectId}/chapters?view=outline`),
       api<{ beats: StoryBeat[] }>(`/api/projects/${projectId}/beats`),
       api<{ items: ForeshadowingV2[]; alerts: Array<{ id: string; title: string; alertType: string; message: string }> }>(
@@ -84,6 +86,7 @@ export function StorylineStudio() {
     setWorld(entityRes)
     setFormats(fmtRes.formats)
     setPlotlines(plRes.plotlines)
+    setEvents(plRes.events)
     setChapters(chRes)
     setBeats(beatRes.beats)
     setClues(clueRes.items)
@@ -192,8 +195,8 @@ export function StorylineStudio() {
   }
 
   const lanes = useMemo(() => {
-    const grouped: Array<{ id: string; name: string; color: string; summary: string; items: StoryBeat[] }> = plotlines.map((p) => ({
-      id: p.id,
+    const grouped: Array<{ line?: Plotline; id: string; name: string; color: string; summary: string; items: StoryBeat[] }> = plotlines.map((p) => ({
+      line: p, id: p.id,
       name: p.name,
       color: p.color || '#13766f',
       summary: p.summary,
@@ -279,7 +282,7 @@ export function StorylineStudio() {
             {lanes.map((lane) => (
               <div key={lane.id || 'unassigned'} className="storyline-lane">
                 <div className="lane-header" style={{ borderLeftColor: lane.color }}>
-                  {lane.id ? <InlineDraft kind="plotlines" id={lane.id} name={lane.name} summary={lane.summary} refresh={load} />
+                  {lane.line ? <PlotlineDraft line={lane.line} events={events} chapters={chapters} beats={lane.items} clues={clues} refresh={load} />
                     : <strong>{lane.name}</strong>}
                   <Button variant="ghost" onClick={() => openCreateBeat(lane.id)}><Plus size={13} /> 添加节拍</Button>
                 </div>

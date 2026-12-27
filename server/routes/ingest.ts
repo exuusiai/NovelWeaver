@@ -5,7 +5,7 @@ import { z } from 'zod'
 import { db, sql } from '../core/db.ts'
 import { chapterContentFingerprint, chunkText, extractText, isEffectivelyEmptyChapter, splitChaptersDetailed, summarize } from '../io/importer.ts'
 import { getModelStatus } from '../core/ai.ts'
-import { analysisQuality, analyzeProjectData, createAnalysisJob, startAnalysisJob, updateAnalysisJob, pumpAnalysis } from './analysis-service.ts'
+import { analysisQuality, analyzeProjectData, createAnalysisJob, startAnalysisJob, updateAnalysisJob, pumpAnalysis, pendingAnalysis } from './analysis-service.ts'
 import { asyncRoute, contentHash, analysisModelRequired, bindChapterToVolume, decodeRow, deduplicateImportedChapters, removeChapterWithMemory, requireProject } from './helpers.ts'
 
 export const ingestRouter = Router()
@@ -180,9 +180,14 @@ ingestRouter.post('/api/projects/:projectId/analyze', asyncRoute(async (req, res
 
 ingestRouter.post('/api/projects/:projectId/analysis/jobs', (req, res) => {
   const projectId = String(req.params.projectId); requireProject(projectId)
+  const incremental = req.body?.incremental === true
+  if (incremental) {
+    const { ids, message } = pendingAnalysis(projectId)
+    if (!ids.length) return res.json({ upToDate: true, message })
+  }
   if (!getModelStatus().configured) throw analysisModelRequired()
-  const replaceCandidates = Boolean(req.body?.replaceCandidates)
-  const jobId = createAnalysisJob(projectId, { replaceCandidates })
+  const replaceCandidates = !incremental && Boolean(req.body?.replaceCandidates)
+  const jobId = createAnalysisJob(projectId, { replaceCandidates, incremental })
   startAnalysisJob(jobId)
   res.status(202).json(decodeRow(sql.get<Record<string, unknown>>('SELECT * FROM analysis_jobs WHERE id = ?', jobId)!))
 })
@@ -225,7 +230,7 @@ ingestRouter.post('/api/analysis/jobs/:jobId/retry', (req, res) => {
   const decoded = decodeRow(previous); const result = decoded.result as { failures?: Array<{ chapterIds: string[] }>; changedChapterIds?: string[] } | undefined
   const failedIds = [...new Set([...(result?.failures || []).flatMap((failure) => failure.chapterIds), ...(result?.changedChapterIds ?? [])])]
   if (!failedIds.length && previous.status !== 'failed') return res.status(409).json({ error: '这个任务没有可重试的失败章节。' })
-  const jobId = createAnalysisJob(String(previous.project_id), { stage: previous.replace_candidates === -1 ? 'second-pass' : 'queued', replaceCandidates: previous.replace_candidates === 1, message: failedIds.length ? `准备重试 ${failedIds.length} 个失败章节` : '准备重试分析' })
+  const jobId = createAnalysisJob(String(previous.project_id), { incremental: previous.incremental === 1 && !failedIds.length, stage: previous.replace_candidates === -1 ? 'second-pass' : 'queued', replaceCandidates: previous.replace_candidates === 1, message: failedIds.length ? `准备重试 ${failedIds.length} 个失败章节` : '准备重试分析' })
   startAnalysisJob(jobId, failedIds.length ? failedIds : undefined)
   res.status(202).json(decodeRow(sql.get<Record<string, unknown>>('SELECT * FROM analysis_jobs WHERE id = ?', jobId)!))
 })

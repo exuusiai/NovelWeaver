@@ -1,11 +1,11 @@
-import { ActivityIcon, useActivities } from '../activity-context'
+import { ActivityIcon, analysisPath, useActivities } from '../activity-context'
 import { useDensity } from '../density-context'
 import { GuideContext, OnboardingTour, type Guide } from './OnboardingTour'
 import { useEffect, useState } from 'react'
 import { NavLink, useLocation, useNavigate } from 'react-router-dom'
 import {
   House, ArrowLeft, BookOpenText, Boxes, BrainCircuit, ChevronDown, CircleGauge, CornerDownLeft,
-  FileUp, FlaskConical, Layers, ListChecks, Network, Menu, PanelLeftClose, PenLine, Pin, PinOff, Plus, Search, Settings, ShieldCheck, Sparkles,
+  FileUp, Layers, ListChecks, Network, Menu, PanelLeftClose, PenLine, Pin, PinOff, Plus, Search, Settings, ShieldCheck, Sparkles,
 } from 'lucide-react'
 import { useProject } from '../project-context'
 import { Button, LoadingState, ControlTooltip, tooltip } from './ui'
@@ -25,8 +25,7 @@ function navigation(mode: typeof modes[LongFormat]) {
     ['/bible', mode.bible, Boxes],
     ['/graph', '关系图', Network],
     ['/memory', '记忆', BrainCircuit],
-    ['/analysis', '分析', FlaskConical],
-    ['/review', mode.review, ShieldCheck],
+    ['/review', '分析与审查', ShieldCheck],
     ['/settings', '设置', Settings],
   ] as const
 }
@@ -35,13 +34,19 @@ const subtitles: Record<string, string> = {
   '/overview': '把今天的创作推进到下一步',
   '/graph': '人物、势力、地点与事件因果的可视化网络',
   '/memory': '搜索原文证据并检查上下文召回',
-  '/analysis': '管理长篇分析任务、质量指标与二次复核',
+  '/review': '检查故事连续性，提取正文中的人物、事件与事实',
   '/settings': '配置模型、导入导出与项目基线',
 }
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const { routes } = useActivities()
+  const hubEntries = [routes['/review'], routes[analysisPath]].filter(Boolean)
+  const hubActivity = { running: hubEntries.flatMap(entry => entry.running), unread: hubEntries.some(entry => entry.unread) }
   const navTarget = (path: string) => {
+    if (path === '/review') {
+      const tab = hubEntries.find(entry => entry.unread) ?? hubEntries.find(entry => entry.running.length || entry.paused)
+      return path + (tab?.location.search ?? '')
+    }
     const entry = routes[path]
     return entry && (entry.running.length || entry.unread || entry.paused) ? path + entry.location.search : path
   }
@@ -76,7 +81,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const nav = navigation(mode)
   const title = home ? '创作首页' : nav.find(([path]) => path === location.pathname)?.[1] || 'NovelWeaver'
   useEffect(() => { document.title = [title, !home && project?.name, 'NovelWeaver'].filter(Boolean).join(' · ') }, [title, home, project?.name])
-  const subtitle = ['/storyline', '/write', '/bible', '/review'].includes(location.pathname)
+  const subtitle = ['/storyline', '/write', '/bible'].includes(location.pathname)
     ? `${project?.name || mode.label} · ${mode.structure}` : subtitles[location.pathname]
 
   useEffect(() => {
@@ -107,7 +112,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       window.removeEventListener('novelweaver:model', refresh)
     }
   }, [location.pathname])
-  const modelName = modelStatus?.model === 'deepseek-flash' ? 'DeepSeek-V4.1-Flash · 1214' : modelStatus?.model
+  const modelName = modelStatus?.model
   const statusLabel = !modelStatus ? '模型状态待查询' : !modelStatus.configured ? '本地规则模式'
     : modelStatus.lastProbeError ? '连接测试失败' : modelStatus.verifiedAt ? modelName + ' 已连接' : modelName + ' 已配置'
 
@@ -122,7 +127,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     }
     if (!q) {
       items.push({ key: 'act-import', label: '导入文稿', hint: '总览 · 预览后写入', icon: FileUp, run: () => navigate('/overview') })
-      items.push({ key: 'act-review', label: '运行连续性审查', hint: '审查中心', icon: ListChecks, run: () => navigate('/review') })
+      items.push({ key: 'act-review', label: '运行连续性审查', hint: '分析与审查', icon: ListChecks, run: () => navigate('/review') })
       items.push({ key: 'act-write', label: '继续写作', hint: mode.write, icon: PenLine, run: () => navigate('/write') })
     }
     return items
@@ -175,7 +180,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <div className="project-select-wrap"><select id="active-project" disabled={!projects.length} value={projectId} onChange={(event) => setProjectId(event.target.value)}>{projects.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select><ChevronDown size={15} /></div>
           <button className="new-project" onClick={() => backHome(true)}><Plus size={15} /> 新建项目</button>
         </div>
-        <nav aria-label="项目工作区">{nav.map(([to, label, Icon]) => <NavLink key={to} to={navTarget(to)} {...sidebarLabel(label)}><ActivityIcon entry={routes[to]}><Icon size={18} /></ActivityIcon><span>{label}</span>{to === '/review' && (project?.open_review_count ?? 0) > 0 && <b>{project?.open_review_count}</b>}</NavLink>)}</nav>
+        <nav aria-label="项目工作区">{nav.map(([to, label, Icon]) => <NavLink key={to} to={navTarget(to)} {...sidebarLabel(label)}><ActivityIcon entry={to === '/review' ? hubActivity : routes[to]}><Icon size={18} /></ActivityIcon><span>{label}</span>{to === '/review' && (project?.open_review_count ?? 0) > 0 && <b>{project?.open_review_count}</b>}</NavLink>)}</nav>
         <div className="sidebar-foot"><div className={`model-dot ${modelStatus?.verifiedAt ? '' : 'warning'}`} /><span>{statusLabel}</span><button className="sidebar-pin" onClick={() => setPinned((value) => !value)} {...sidebarLabel(pinned ? '取消固定左侧栏' : '固定左侧栏')}>{pinned ? <Pin size={15} /> : <PinOff size={15} />}</button></div>
       </>}
     </aside>

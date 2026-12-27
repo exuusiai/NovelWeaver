@@ -4,7 +4,7 @@ import { Router } from 'express'
 import { z } from 'zod'
 import { db, sql } from '../core/db.ts'
 import { getModelStatus } from '../core/ai.ts'
-import { chapterOutlineMarkdown, decomposeOutline, matchPlanBeats, sameVolume, splitBook, splitVolume, splitVolumePlans, type OutlineDecomposition, type PlanBeat, outlineDecompositionSchema } from '../planning/planner.ts'
+import { chapterOutlineMarkdown, decomposeOutline, matchPlanBeats, sameVolume, splitBook, splitVolume, type OutlineDecomposition, type PlanBeat, outlineDecompositionSchema } from '../planning/planner.ts'
 import { asyncRoute, decodeRow, disconnectSignal, reorderPositionsByVolume, removeStalePlannedChapter, requireProject } from './helpers.ts'
 
 const projectBeats = (id: string) => sql.all<PlanBeat>(
@@ -20,7 +20,7 @@ function writePlotlines(projectId: string, plotlines: OutlineDecomposition['plot
     const existing = sql.get<{ id: string }>('SELECT id FROM plotlines WHERE project_id=? AND name=?', projectId, plotline.name)
     const plotlineId = existing?.id || sql.id()
     if (!existing) {
-      sql.run('INSERT INTO plotlines VALUES (?, ?, ?, ?, ?, ?, ?, ?)', plotlineId, projectId, plotline.name, plotline.type, plotline.summary, plotline.color || colors[index % colors.length], 'active', stamp)
+      sql.run('INSERT INTO plotlines (id,project_id,name,type,summary,color,status,created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', plotlineId, projectId, plotline.name, plotline.type, plotline.summary, plotline.color || colors[index % colors.length], 'active', stamp)
       result.plotlines += 1
     }
     plotline.events.forEach((event) => {
@@ -201,7 +201,7 @@ storyRouter.post('/api/projects/:projectId/plotlines', (req, res) => {
   requireProject(req.params.projectId)
   const body = z.object({ name: z.string().min(1), type: z.string().default('main'), summary: z.string().default(''), color: z.string().default('#13766f') }).parse(req.body)
   const itemId = sql.id()
-  sql.run('INSERT INTO plotlines VALUES (?, ?, ?, ?, ?, ?, ?, ?)', itemId, req.params.projectId, body.name, body.type, body.summary, body.color, 'active', sql.now())
+  sql.run('INSERT INTO plotlines (id,project_id,name,type,summary,color,status,created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', itemId, req.params.projectId, body.name, body.type, body.summary, body.color, 'active', sql.now())
   res.status(201).json(sql.get('SELECT * FROM plotlines WHERE id = ?', itemId))
 })
 
@@ -236,7 +236,7 @@ storyRouter.post('/api/projects/:projectId/foreshadowing', (req, res) => {
   res.status(201).json(sql.get('SELECT * FROM foreshadowing WHERE id = ?', itemId))
 })
 
-type Volume = { id: string; project_id: string; title: string; summary: string; updated_at: string }
+type Volume = { id: string; project_id: string; order_index: number; title: string; summary: string; updated_at: string }
 const conflict = () => Object.assign(new Error('大纲、分卷或章节已变化，未写入。请刷新后重试。'), { status: 409 })
 
 function planningContext(projectId: string) {
@@ -273,18 +273,12 @@ storyRouter.post('/api/outlines/:outlineId/split-volumes', asyncRoute(async (req
         ['第一卷','第一幕','主线第一章'].includes(before.volumes[0].title) &&
         !plan.volumes.some(v => v.title === before.volumes[0].title) ? before.volumes[0] : undefined)
     if (row) remaining.delete(row)
-    return { item, id: row?.id ?? sql.id(), previous: full && row ? volumeSnapshot(row.id) : undefined }
+    return { item, id: row?.id ?? sql.id() }
   })
-  // All remote work runs before the single write transaction. A bad last
-  // volume, a cancellation or a concurrent edit leaves the whole book intact.
-  const context = { ...before.context, lines: [...new Set([...before.context.lines, ...plan.plotlines.map(p => p.name)])], signal }
-  const details = full ? await splitVolumePlans(context, targets) : []
+  // Persist the directory first so even a failed volume has a retry target.
   signal.throwIfAborted()
   db.transaction(() => {
     if (JSON.stringify(snapshot()) !== JSON.stringify(before)) throw conflict()
-    for (const { previous, id } of targets) {
-      if (previous && JSON.stringify(volumeSnapshot(id)) !== JSON.stringify(previous)) throw conflict()
-    }
     const stamp = sql.now()
     writePlotlines(projectId, plan.plotlines, stamp, result)
     targets.forEach(({ item, id }, i) => {
@@ -295,11 +289,34 @@ storyRouter.post('/api/outlines/:outlineId/split-volumes', asyncRoute(async (req
     // Never discard unmatched volumes or move chapters between volumes.
     let index = plan.volumes.length
     for (const v of remaining) sql.run('UPDATE volumes SET order_index=? WHERE id=?', index++, v.id)
-    details.forEach((detail, i) => writeVolumeChapters(volumeSnapshot(targets[i].id), detail, result, stamp))
     reorderPositionsByVolume(projectId)
     sql.run('UPDATE projects SET updated_at=? WHERE id=?', stamp, projectId)
   })()
-  res.json(result)
+  const failedVolumes = []
+  if (full) {
+    const planned = targets.map(({ id, item }) => ({ item, initial: volumeSnapshot(id) }))
+    let context = planningContext(projectId)
+    let missingPositions = 0
+    for (const { item, initial } of planned) {
+      signal.throwIfAborted()
+      try {
+        // Earlier writes can introduce new plotlines. Other edits invalidate the snapshot.
+        const current = { ...initial, context }
+        if (JSON.stringify(volumeSnapshot(initial.volume.id)) !== JSON.stringify(current)) throw conflict()
+        const counts = await splitAndSaveVolume(current, signal, item, missingPositions)
+        result.chapters += counts.chapters
+        result.beats += counts.beats
+        result.skippedChapters += counts.skippedChapters
+        context = planningContext(projectId)
+      } catch (error) {
+        signal.throwIfAborted()
+        failedVolumes.push({ id: initial.volume.id, title: item.title, error: (error as Error).message })
+        // Reserve chapter numbers for a retry of a missing middle volume.
+        missingPositions += Math.max(0, (item.chapterCount ?? 0) - initial.chapters.length)
+      }
+    }
+  }
+  res.json({ ...result, failedVolumes })
 }))
 
 function volumeSnapshot(volumeId: string) {
@@ -320,28 +337,40 @@ function volumeSnapshot(volumeId: string) {
     FROM story_beats s LEFT JOIN chapter_volume_bindings b ON b.chapter_id=s.chapter_id
     WHERE s.project_id=? AND (b.volume_id=? OR (s.chapter_id IS NULL AND s.volume_id=?)) ORDER BY s.order_index`,
     projectId, volumeId, volumeId)
-  return { volume, chapters, beats, context: planningContext(projectId) }
+  const lastVolume = sql.get<{ id: string }>('SELECT id FROM volumes WHERE project_id=? ORDER BY order_index DESC,id DESC LIMIT 1', projectId)
+  return { volume, chapters, beats, finalVolume: lastVolume?.id === volumeId, context: planningContext(projectId) }
 }
 
 storyRouter.post('/api/volumes/:volumeId/split-chapters', asyncRoute(async (req, res) => {
-  const volumeId = String(req.params.volumeId)
-  const before = volumeSnapshot(volumeId)
-  const signal = disconnectSignal(res)
-  const plan = await splitVolume({ ...before.context, signal }, before.volume, before.chapters, before.beats)
+  res.json(await splitAndSaveVolume(volumeSnapshot(String(req.params.volumeId)), disconnectSignal(res)))
+}))
+
+async function splitAndSaveVolume(before: ReturnType<typeof volumeSnapshot>, signal: AbortSignal,
+  volume: Parameters<typeof splitVolume>[1] = before.volume, missingPositions = 0) {
+  const volumeId = before.volume.id
+  // Read the prior ending only after the previous queued write has committed.
+  const ending = sql.get<{ state: string }>(`SELECT COALESCE(NULLIF(s.turn,''),c.summary) state FROM volumes v
+    JOIN chapter_volume_bindings b ON b.volume_id=v.id JOIN chapters c ON c.id=b.chapter_id
+    LEFT JOIN story_beats s ON s.chapter_id=c.id
+    WHERE v.project_id=? AND v.order_index=(SELECT MAX(order_index) FROM volumes WHERE project_id=? AND order_index<?)
+    ORDER BY b.order_index DESC, s.order_index DESC LIMIT 1`,
+    before.volume.project_id, before.volume.project_id, before.volume.order_index)
+  const plan = await splitVolume({ ...before.context, signal }, { ...volume, finalVolume: before.finalVolume, previousVolumeExit: ending?.state },
+    before.chapters, before.beats)
   signal.throwIfAborted()
   const result = { chapters: 0, skippedChapters: 0, beats: 0 }
   db.transaction(() => {
     if (JSON.stringify(volumeSnapshot(volumeId)) !== JSON.stringify(before)) throw conflict()
     const stamp = sql.now()
-    writeVolumeChapters(before, plan, result, stamp)
+    writeVolumeChapters(before, plan, result, stamp, missingPositions)
     reorderPositionsByVolume(before.volume.project_id)
     sql.run('UPDATE projects SET updated_at=? WHERE id=?', stamp, before.volume.project_id)
   })()
-  res.json(result)
-}))
+  return result
+}
 
 function writeVolumeChapters(before: ReturnType<typeof volumeSnapshot>, plan: Awaited<ReturnType<typeof splitVolume>>,
-  result: { chapters: number; skippedChapters: number; beats: number }, stamp: string) {
+  result: { chapters: number; skippedChapters: number; beats: number }, stamp: string, missingPositions: number) {
   const { volume, chapters, beats, context } = before
   const { id: volumeId, project_id: projectId } = volume
   const used = new Set<string>()
@@ -364,7 +393,7 @@ function writeVolumeChapters(before: ReturnType<typeof volumeSnapshot>, plan: Aw
       beats.find(b => !b.chapter_id && !linked.has(b.id) && chapterSubject(b.title) === subject)
     if (beat && linked.has(beat.id)) throw conflict()
     if (beat) linked.add(beat.id)
-    const number = offset + index + 1
+    const number = offset + missingPositions + index + 1
     if (previous && !previous.editable) {
       result.skippedChapters++
     } else {
@@ -383,7 +412,7 @@ function writeVolumeChapters(before: ReturnType<typeof volumeSnapshot>, plan: Aw
     let lineId = sql.get<{ id: string }>('SELECT id FROM plotlines WHERE project_id=? AND name=?', projectId, lineName)?.id
     if (!lineId) {
       lineId = sql.id()
-      sql.run("INSERT INTO plotlines VALUES (?,?,?,?,'','#13766f','active',?)", lineId, projectId, lineName,
+      sql.run("INSERT INTO plotlines (id,project_id,name,type,summary,color,status,created_at) VALUES (?,?,?,?,'','#13766f','active',?)", lineId, projectId, lineName,
         context.lines.length ? 'subplot' : 'main', stamp)
       context.lines.push(lineName)
     }

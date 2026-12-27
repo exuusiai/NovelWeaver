@@ -107,10 +107,10 @@ describe('long-form creation', () => {
     const root = 'projects/' + id
     const path = 'v2/' + root + '/one-click-'
     const result = await api(path + 'bootstrap', { prompt: '海岛', reference: '群岛来信', suggestTitle: true })
-    expect(result.source).toBe('deepseek-flash')
+    expect(result.source).toBe('different')
     expect(gateway).toHaveBeenCalledTimes(1)
     const request = JSON.parse(gateway.mock.calls[0][1].body as string)
-    expect(request.model).toBe('deepseek-flash')
+    expect(request.model).toBe('different')
     expect(request.messages[0].content).toContain('好感')
     expect(request.messages[1].content).toContain('群岛来信')
     expect(await api(root)).toMatchObject({ name: proposal.title, premise: proposal.premise })

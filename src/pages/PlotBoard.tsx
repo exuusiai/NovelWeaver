@@ -1,10 +1,10 @@
 import { PlanningRules } from '../components/PlanningRules'
 import { useActivity } from '../activity-context'
-import { useLocation } from 'react-router-dom'
-import { OutlineTree, type OutlineChapter } from '../components/OutlineTree'
+import { useLocation, useNavigate } from 'react-router-dom'
+import { OutlineTree, type OutlineChapter, type SplitState } from '../components/OutlineTree'
 import { StorylineStudio } from './StorylineStudio'
 import { CopyCandidate } from '../components/WriteCandidate'
-import { InlineDraft } from '../components/InlineDraft'
+import { PlotlineDraft } from '../components/PlotlineDraft'
 import { modes } from '../formats'
 import { longFormat } from '../../shared/formats'
 import { useEffect, useMemo, useRef, useState } from 'react'
@@ -12,7 +12,7 @@ import { BookPipeline } from '../components/BookPipeline'
 import { PlotWorkshop } from '../components/PlotWorkshop'
 import { streamDraft, adoptSuggestion, type Suggestion } from '../plot-drafts'
 import { PenLine, CalendarClock, Check, ChevronLeft, ChevronRight, CircleDot, Compass, Edit3, Flag, GitBranch, Loader2, Plus, RefreshCw, Rows3, Save, Sparkles } from 'lucide-react'
-import { api, generateCandidate, patch, post, reportError, requireCandidate } from '../api'
+import { api, generateCandidate, patch, post, reportError, userMessage, requireCandidate } from '../api'
 import { useManuscriptAnalysis } from '../use-manuscript-analysis'
 import { useProject } from '../project-context'
 import type { Foreshadowing, GenerationResult, StoryBeat, Volume, Plotline, StoryEvent, StoryOutline } from '../types'
@@ -47,6 +47,7 @@ export function PlotBoard() {
   const { projectId, project, reloadProjects, bootstrap, dismissBootstrap } = useProject()
   const initializing = bootstrap?.status === 'running'
   const location = useLocation()
+  const navigate = useNavigate()
   const [tab, setTab] = useState('tree')
   const [treeEditing, setTreeEditing] = useState(false)
   const [volumes, setVolumes] = useState<Volume[]>([])
@@ -149,23 +150,75 @@ export function PlotBoard() {
     setOutlines((rows) => rows.map((item) => item.id === saved.id ? saved : item.status === 'current' ? { ...item, status: 'archived' } : item))
   }
 
-  const split = (volumeId?: string, full = false) => activity.run(async ({ signal }) => {
-    if (!volumeId && !activeOutline) return
-    setPending(volumeId || (full ? 'full' : 'book'))
+  const queue = useRef<string[]>([])
+  const [splits, setSplits] = useState<Record<string, SplitState>>({})
+  const updateSplit = (id: string, state: SplitState) => setSplits(rows => ({ ...rows, [id]: state }))
+  const cancelQueued = (id: string) => {
+    const index = queue.current.indexOf(id)
+    if (index < 1) return
+    queue.current.splice(index, 1)
+    updateSplit(id, 'idle')
+  }
+  const enqueue = (id: string) => {
+    if (queue.current.includes(id)) return
+    queue.current.push(id)
+    if (queue.current.length > 1) {
+      updateSplit(id, 'queued')
+      return
+    }
+    // One activity owns the entire FIFO, including refreshes between requests.
+    return activity.run(async ({ signal }) => {
+      setPending('queue')
+      setNotice('')
+      const messages: string[] = []
+      try {
+        while (queue.current.length && !signal.aborted) {
+          const current = queue.current[0]
+          const title = volumes.find(v => v.id === current)?.title
+          updateSplit(current, 'running')
+          try {
+            const result = await post<{ chapters: number; skippedChapters: number; beats: number }>(
+              `/api/volumes/${current}/split-chapters`, {}, signal)
+            updateSplit(current, 'done')
+            messages.push(`《${title}》已写入 ${result.chapters} 章细纲，生成或更新 ${result.beats} 个节拍。${result.skippedChapters ? '保留已有作品 ' + result.skippedChapters + ' 章。' : ''}`)
+          } catch (error) {
+            if (signal.aborted) break
+            updateSplit(current, 'failed')
+            messages.push(`《${title}》拆分失败，可单独重试。${userMessage(error)}`)
+          }
+          setNotice(messages.join(' '))
+          await Promise.all([load(), reloadProjects()]).catch(reportError)
+          queue.current.shift()
+        }
+      } finally {
+        for (const id of queue.current.splice(0)) updateSplit(id, 'idle')
+        setPending('')
+      }
+    })
+  }
+
+  const split = (full = false) => activity.run(async ({ signal }) => {
+    if (!activeOutline) return
+    setPending(full ? 'full' : 'book')
+    setSplits({})
     setNotice('')
     try {
-      if (volumeId) {
-        const result = await post<{ chapters: number; skippedChapters: number; beats: number }>(
-          `/api/volumes/${volumeId}/split-chapters`, {}, signal)
-        setNotice(`已写入 ${result.chapters} 章细纲，生成或更新 ${result.beats} 个节拍。${result.skippedChapters ? '保留已有作品 ' + result.skippedChapters + ' 章。' : ''}`)
+      const result = await post<{ volumes: number; chapters: number; skippedChapters: number; plotlines: number; events: number
+        failedVolumes: { id: string; title: string; error: string }[] }>(
+        `/api/outlines/${activeOutline.id}/split-volumes`, { includeChapters: full }, signal)
+      const failures = result.failedVolumes
+      if (failures.length) {
+        for (const failure of failures) updateSplit(failure.id, 'failed')
+        setNotice(`已保存 ${result.volumes - failures.length}/${result.volumes} 卷，共写入 ${result.chapters} 章细纲。请展开以下分卷单独重试。 ` +
+          failures.map(f => `《${f.title}》${userMessage(f.error)}`).join(' '))
       } else {
-        const result = await post<{ volumes: number; chapters: number; skippedChapters: number; plotlines: number; events: number }>(
-          `/api/outlines/${activeOutline.id}/split-volumes`, { includeChapters: full }, signal)
         setNotice(full ? '已拆分 ' + result.volumes + ' 卷，写入 ' + result.chapters + ' 章细纲，保留 ' + result.skippedChapters + ' 章已有作品。'
           : `已写入 ${result.volumes} 卷细纲，新增 ${result.plotlines} 条剧情线、${result.events} 个事件。展开分卷，继续拆分逐章细纲。`)
       }
-      await Promise.all([load(), reloadProjects()])
-    } finally { setPending('') }
+    } finally {
+      await Promise.all([load(), reloadProjects()]).catch(reportError)
+      setPending('')
+    }
   })
 
   const { analyzing, analysisNotice, analyzeManuscript } = useManuscriptAnalysis(projectId, load)
@@ -245,7 +298,7 @@ export function PlotBoard() {
     {tab !== 'timeline' && <PlanningRules chapterCount={tab === 'tree' ? chapters.length : undefined} />}
     {tab === 'tree' && <>
       <BookPipeline outlines={outlines} volumes={volumes} chapters={chapters} disabled={locked}
-        setRunning={setWritingBook} refresh={load}
+        setRunning={setWritingBook} refresh={load} openStudio={id => navigate('/write?chapterId=' + encodeURIComponent(id))}
         onSaved={(chapter, words) => setChapters(rows => rows.map(c => c.id === chapter.id ? { ...c, word_count: words } : c))} />
       <section className="surface outline-workbench">
         <header>
@@ -261,7 +314,7 @@ export function PlotBoard() {
             <Button variant="secondary" onClick={() => split()} disabled={locked || activeOutline?.status !== 'current'}>
               {pending === 'book' ? '正在拆分…' : '一键拆分为分卷细纲'}
             </Button>
-            <Button onClick={() => split(undefined, true)} disabled={locked || activeOutline?.status !== 'current'}>
+            <Button onClick={() => split(true)} disabled={locked || activeOutline?.status !== 'current'}>
               {pending === 'full' ? '正在逐卷拆分…' : '一键拆分全书至逐章细纲'}
             </Button>
             {busy && <Button variant="secondary" onClick={activity.pause}>暂停并重新编辑</Button>}
@@ -296,12 +349,12 @@ export function PlotBoard() {
       {notice && <div role="status" className="creation-notice">{notice}<Button variant="ghost" onClick={() => setNotice('')}>关闭</Button></div>}
       {activeOutline && activeOutline.status !== 'current' && <p>正在预览其他版本。下方是项目现有分卷，采用此版本后可继续拆分。</p>}
       <OutlineTree volumes={volumes} chapters={chapters} beats={beats} lines={data.plotlines} projectId={projectId}
-        busy={writingBook || busy || dirty || outlineEditing || Boolean(activeOutline && activeOutline.status !== 'current')} pending={pending} refresh={load}
-        split={split} editing={treeEditing} setEditing={setTreeEditing} />
+        busy={writingBook || (busy && pending !== 'queue') || dirty || outlineEditing || Boolean(activeOutline && activeOutline.status !== 'current')} queueing={pending === 'queue'} splits={splits} cancelQueued={cancelQueued} refresh={load}
+        split={enqueue} editing={treeEditing} setEditing={setTreeEditing} />
     </>}
     {tab === 'ledger' && <StorylineStudio />}
     {tab === 'timeline' && <>
-    <section className="plotline-strip"><div className="section-heading"><div><h2>剧情线</h2><p>主线、支线、阶段目标与人物弧可以并存和更替</p></div><div className="section-actions"><Button variant="secondary" onClick={analyzeManuscript} disabled={analyzing}>{analyzing ? <Loader2 className="spin" size={15} /> : <RefreshCw size={15} />} {analyzing ? '正在同步…' : '从文稿同步'}</Button><Button variant="secondary" onClick={() => setPlotOpen(true)}><Plus size={15} /> 新建剧情线</Button></div></div>{analyzing && <LoadingState label="正在分批提取事件、剧情线与事实摘要" />}{analysisNotice && <p className="analysis-notice">{analysisNotice}</p>}<div className="plotline-cards">{data.plotlines.map((plot) => <article key={plot.id} style={{ '--plot-color': plot.color } as React.CSSProperties}><div><GitBranch size={17} /><Badge tone={plot.status === 'candidate' ? 'amber' : 'neutral'}>{plot.status === 'candidate' ? '候选' : typeLabel(plot.type)}</Badge></div><InlineDraft kind="plotlines" id={plot.id} name={plot.name} summary={plot.summary} refresh={load} /><span>{data.events.filter((event) => event.plotline_id === plot.id).length} 个事件</span></article>)}</div></section>
+    <section className="plotline-strip"><div className="section-heading"><div><h2>剧情线</h2><p>主线、支线、阶段目标与人物弧可以并存和更替</p></div><div className="section-actions"><Button variant="secondary" onClick={analyzeManuscript} disabled={analyzing}>{analyzing ? <Loader2 className="spin" size={15} /> : <RefreshCw size={15} />} {analyzing ? '正在同步…' : '从文稿同步'}</Button><Button variant="secondary" onClick={() => setPlotOpen(true)}><Plus size={15} /> 新建剧情线</Button></div></div>{analyzing && <LoadingState label="正在分批提取事件、剧情线与事实摘要" />}{analysisNotice && <p className="analysis-notice">{analysisNotice}</p>}<div className="plotline-cards">{data.plotlines.map((plot) => <article key={plot.id} style={{ '--plot-color': plot.color } as React.CSSProperties}><div><GitBranch size={17} /><Badge tone={plot.status === 'candidate' ? 'amber' : 'neutral'}>{plot.status === 'candidate' ? '候选' : typeLabel(plot.type)}</Badge></div><PlotlineDraft line={plot} events={data.events} beats={beats} chapters={chapters} clues={data.foreshadowing} refresh={load} /><span>{data.events.filter((event) => event.plotline_id === plot.id).length} 个事件</span></article>)}</div></section>
 
     <div className="plot-toolbar"><div className="segmented"><button className={view === 'timeline' ? 'active' : ''} onClick={() => setView('timeline')}><CalendarClock size={15} /> 时间轴</button><button className={view === 'lanes' ? 'active' : ''} onClick={() => setView('lanes')}><Rows3 size={15} /> 多轨线</button><button className={view === 'board' ? 'active' : ''} onClick={() => setView('board')}><CircleDot size={15} /> 状态看板</button></div><div><Button variant="secondary" onClick={() => setEventOpen(true)}><Plus size={15} /> 添加事件</Button></div></div>
     <div className="plot-content-grid">

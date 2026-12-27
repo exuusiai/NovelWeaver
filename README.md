@@ -39,7 +39,7 @@
 - **内置 4 步交互式新手教程**：首次访问自动引导，顶栏可随时重看。
 
 ### 2. Super Agent 双层架构 + Writer–Reader 双视角 Harness
-- **Layer 1 导演调度层**：默认接入低延迟 `DeepSeek-V4.1-Flash (1214)`，并行派发只读取证（粗到细检索 + HippoRAG 多跳 + 双时序事实 + 伏笔台账 + 上场读者快照，耗时 `< 10ms`），Token-by-Token 真流式推送正文。
+- **Layer 1 导演调度层**：使用作者配置的主模型或精修模型，并行派发只读取证（粗到细检索 + HippoRAG 多跳 + 双时序事实 + 伏笔台账 + 上场读者快照，耗时 `< 10ms`），Token-by-Token 真流式推送正文。
 - **信息物理分层**：Writer 上下文强制切分为 `CAN_WRITE`（可直接写进正文）、`SECRET_CONSTRAINTS`（只能暗中影响潜台词与动作，严禁说破）与 `TARGET_READER_EFFECT`（希望读者注意/怀疑/禁知什么）。
 - **物理隔离盲测读者（Blind Reader）**：代码级隔离——盲测读者**只能读取已接受历史正文 + 上场读者认知快照 + 当前候选正文**，绝不接触作者秘密或后续大纲，诚实输出新知、怀疑、记住的线索、开放问题与 4 维情绪指标（好奇 / 紧张 / 惊讶 / 困惑）。
 - **双级失败回路 & 原子提交**：
@@ -86,7 +86,9 @@
 |---|---|---|
 | Node.js | `22.x`（`>=22 <23`） | 必须（匹配 `better-sqlite3` 原生绑定） |
 | pnpm | `10.x` | 推荐（`corepack enable` 或 `npm i -g pnpm`） |
-| OpenAI 兼容 API | 可选 | 默认适配 DeepSeek（`deepseek-flash` / `deepseek-v4-pro`）及任意 OpenAI 兼容网关 |
+| 模型网关 | 可选 | 支持 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 和 Gemini REST |
+
+未配置时以本地模式启动。可在设置页选择服务商预设并编辑地址、协议、模型和认证信息。设置页的修改仅在当前服务进程生效，所有项目共用，重启后恢复环境变量配置。多人部署时请分别运行服务实例以隔离凭据。
 
 ```bash
 # 1. 安装依赖
@@ -94,14 +96,15 @@ pnpm install
 
 # 2. 配置本地环境变量（.env 已被 .gitignore 排除，密钥绝不入库）
 cp .env.server.example .env
-# 在 .env 中填入 AI_BASE_URL / AI_API_KEY / AI_MODEL，并设 NOVELWEAVER_OFFLINE=0
+# 需要模型时填写 AI_PROTOCOL / AI_BASE_URL / AI_API_KEY / AI_MODEL，并设 NOVELWEAVER_OFFLINE=0
+# 无需密钥的本地服务可显式设置 AI_KEYLESS=1，精修模型可单独填写 AI_STRONG_MODEL
 
 # 3. 启动本地开发工作台（前端 http://127.0.0.1:5173，后端 API http://127.0.0.1:4300）
 pnpm dev
 
 # 4. 运行类型检查、全量测试与离线回归门
 pnpm typecheck
-NOVELWEAVER_DATA_DIR=:memory: pnpm test          # 276 项通过，另有 4 项依赖本地语料的测试自动跳过
+NOVELWEAVER_DATA_DIR=:memory: pnpm test          # 缺少本地语料时，对应的可选测试自动跳过
 NOVELWEAVER_DATA_DIR=:memory: NOVELWEAVER_OFFLINE=1 AI_API_KEY= pnpm eval
 pnpm eval:harness                                # 20 项 Harness 离线验收
 pnpm eval:tasks                                  # 30 项任务适配离线验收

@@ -78,12 +78,14 @@ export function saveChapterHistory(chapter: { id: string; project_id: string; ti
   // 历史快照连同当时细纲一起存：恢复旧稿时正文与细纲回到同一版本，
   // 不再出现"旧正文 + 新细纲"的混合状态
   const outline = sql.get<{ content: string }>('SELECT content FROM chapter_outlines WHERE chapter_id=?', chapter.id)?.content || ''
+  const historyId = sql.id()
   sql.run('INSERT INTO chapter_history (id, chapter_id, project_id, title, content, summary, word_count, created_at, detailed_outline) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-    sql.id(), chapter.id, chapter.project_id, chapter.title, chapter.content, chapter.summary,
+    historyId, chapter.id, chapter.project_id, chapter.title, chapter.content, chapter.summary,
     chapter.content.replace(/\s/g, '').length, sql.now(), outline)
   sql.run(`DELETE FROM chapter_history WHERE chapter_id = ? AND id NOT IN
-    (SELECT id FROM chapter_history WHERE chapter_id = ? ORDER BY created_at DESC LIMIT ?)`,
+    (SELECT id FROM chapter_history WHERE chapter_id = ? ORDER BY created_at DESC,rowid DESC LIMIT ?)`,
     chapter.id, chapter.id, CHAPTER_HISTORY_LIMIT)
+  return historyId
 }
 
 export function volumeStats(projectId: string) {
@@ -174,10 +176,11 @@ export function recordEntityEdit(projectId: string, action: string, targetId: st
 }
 
 export function refreshEntityMemory(entityId: string) {
-  const entity = sql.get<{ project_id: string; name: string; type: string; summary: string; data: string }>('SELECT project_id, name, type, summary, data FROM entities WHERE id = ?', entityId)
+  const entity = sql.get<{ project_id: string; name: string; type: string; summary: string; data: string; canon_status: string }>('SELECT project_id, name, type, summary, data, canon_status FROM entities WHERE id = ?', entityId)
   if (!entity) return
   const old = sql.all<{ id: string }>('SELECT id FROM memory_chunks WHERE source_type = ? AND source_id = ?', 'entity', entityId)
   old.forEach(({ id }) => sql.run('DELETE FROM memory_fts WHERE id = ?', id)); sql.run('DELETE FROM memory_chunks WHERE source_type = ? AND source_id = ?', 'entity', entityId)
+  if (entity.canon_status === 'deprecated') return
   sql.addMemory(entity.project_id, 'entity', entityId, `${entity.name}：${entity.summary}\n${entity.data}`, entity.summary, `${entity.name} ${entity.type}`)
 }
 

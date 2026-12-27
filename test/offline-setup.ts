@@ -18,3 +18,7 @@ if (originalFetch)
       throw new Error(`Offline test blocked network: ${url.origin}`)
     return originalFetch(input, init)
   }
+
+process.env.AI_PROTOCOL = 'openai-chat'
+process.env.AI_KEYLESS = '0'
+process.env.AI_EXTRA_HEADERS = '{}'

@@ -2,7 +2,7 @@ import { post } from './api'
 
 export type CreationResult = {
   undoId?: string
-  source: 'deepseek-flash' | 'offline'
+  source: string
   entities: string[]
   plotlines: string[]
   beats: string[]
@@ -17,7 +17,7 @@ export function creationNotice(result: CreationResult) {
   const { source, entities, beats, foreshadowing, plotlines } = result
   const counts = [entities.length && `${entities.length} 条设定`, plotlines.length && `${plotlines.length} 条故事线`,
     beats.length && `${beats.length} 个节拍`, foreshadowing.length && `${foreshadowing.length} 处伏笔`].filter(Boolean)
-  const prefix = source === 'deepseek-flash' ? 'AI 生成完成' : '离线模式，已按你的选择生成可编辑占位内容'
+  const prefix = source !== 'offline' ? 'AI 生成完成' : '离线模式，已按你的选择生成可编辑占位内容'
   return `${prefix} · ${counts.join('、') || '已跳过同名设定'}`
 }
 

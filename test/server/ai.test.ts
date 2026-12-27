@@ -87,7 +87,7 @@ it('retries without reasoning_effort, retaining supported controls and streaming
     .mockResolvedValueOnce(Response.json({ choices: [{ message: { content: '{}' } }] }))
     .mockResolvedValueOnce(new Response('data: {"choices":[{"delta":{"content":"一"}}]}\n\ndata: {"choices":[{"delta":{"content":"二"}}]}\n\ndata: [DONE]\n\n'))
   vi.stubGlobal('fetch', gateway)
-  setRuntimeConfig({ baseUrl: 'https://test.invalid', apiKey: 'mock' })
+  setRuntimeConfig({ baseUrl: 'https://test.invalid', model: 'mock-model', apiKey: 'mock' })
   try {
     await fastJsonCompletion('s', 'p')
     const events = []

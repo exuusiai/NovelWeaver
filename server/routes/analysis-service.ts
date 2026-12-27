@@ -1,9 +1,12 @@
+import { characterProfiles, cardData, sceneNote } from '../core/characters.ts'
+import { normalizeName } from '../memory/entity-ontology.ts'
+import { aliases, characterTier } from '../../shared/characters.ts'
 import { bindSources } from '../core/provenance.ts'
 import { db, sql } from '../core/db.ts'
 import { estimateTokens } from '../memory/memory.ts'
-import { analyzeManuscript, characterNameVariants } from '../io/analyzer.ts'
+import { analyzeManuscript, characterNameVariants, rolePair } from '../io/analyzer.ts'
 import { getModelStatus } from '../core/ai.ts'
-import { contentHash, analysisModelRequired, decodeRow } from './helpers.ts'
+import { contentHash, analysisModelRequired, decodeRow, refreshEntityMemory } from './helpers.ts'
 
 export function updateAnalysisJob(jobId: string, values: { status?: string; stage?: string; progress?: number; message?: string; error?: string; result?: unknown }) {
   const current = sql.get<Record<string, unknown>>('SELECT * FROM analysis_jobs WHERE id = ?', jobId)
@@ -30,6 +33,10 @@ export function analysisQuality(projectId: string) {
   const failedJobs = sql.all<{ id: string; message: string; error: string; status: string; stage: string }>("SELECT id, message, error, status, stage FROM analysis_jobs WHERE project_id = ? AND status IN ('failed','partial') ORDER BY created_at DESC LIMIT 20", projectId)
   return {
     run: run ? decodeRow(run) : null,
+    candidates: {
+      entities: sql.all("SELECT name FROM entities WHERE project_id=? AND canon_status='candidate' ORDER BY updated_at DESC LIMIT 6", projectId),
+      facts: sql.all("SELECT subject,substr(value,1,70) value FROM story_facts WHERE project_id=? AND canon_status='candidate' ORDER BY updated_at DESC LIMIT 3", projectId),
+    },
     metrics: {
       chapters: chapters.length, analyzedCharacters: chapters.reduce((sum, row) => sum + row.content.length, 0),
       estimatedInputTokens: chapters.reduce((sum, row) => sum + estimateTokens(row.content), 0),
@@ -47,6 +54,20 @@ export function analysisQuality(projectId: string) {
   }
 }
 
+export function pendingAnalysis(projectId: string) {
+  const rows = sql.all<{ id: string; content: string; analyzed_hash: string }>(
+    "SELECT id,content,analyzed_hash FROM chapters WHERE project_id=? ORDER BY position", projectId)
+    .filter(row => row.content.trim())
+  const ids = rows.filter(row => !row.analyzed_hash || contentHash(row.content) !== row.analyzed_hash).map(row => row.id)
+  return { ids, message: rows.length ? '所有章节情报已是最新。' : '尚无可分析的正文，请先写入章节。' }
+}
+
+function ontologySeed(projectId: string) {
+  return sql.all<{ type: string; name: string; data: string }>(
+    "SELECT type,name,data FROM entities WHERE project_id=? AND canon_status!='deprecated' ORDER BY canon_status='canon' DESC", projectId)
+    .map(({ type,name,data }) => ({ type, name, aliases: aliases(cardData(data).aliases).filter(n => !rolePair(n,name)) }))
+}
+
 export async function analyzeProjectData(projectId: string, replaceCandidates = false, jobId?: string, onlyChapterIds?: string[]) {
   if (!getModelStatus().configured) throw analysisModelRequired()
   if (jobId) updateAnalysisJob(jobId, { status: 'running', stage: 'preparing', progress: 5, message: '正在读取章节并建立分析快照' })
@@ -57,11 +78,12 @@ export async function analyzeProjectData(projectId: string, replaceCandidates = 
   // （替换导入）或章节正文在分析期间被改，旧结果都不允许写回。
   const revisionAtStart = sql.get<{ r: number }>('SELECT import_revision r FROM projects WHERE id=?', projectId)?.r ?? 0
   const jobRevision = jobId ? sql.get<{ r: number }>('SELECT import_revision r FROM analysis_jobs WHERE id=?', jobId)?.r ?? revisionAtStart : revisionAtStart
-  const hashAtStart = new Map(allChapters.map((chapter) => [chapter.id, contentHash(chapter.content)]))
+  const hashAtStart = new Map(chapters.map((chapter) => [chapter.id, contentHash(chapter.content)]))
   const completedChapterIds = new Set<string>()
   let result: Awaited<ReturnType<typeof analyzeManuscript>>
   try {
     result = await analyzeManuscript(chapters, {
+      knownEntities: ontologySeed(projectId),
       concurrency: 2,
       continueOnError: Boolean(jobId),
       shouldPause: () => jobId ? suspended(jobId) : false,
@@ -103,12 +125,16 @@ export async function analyzeProjectData(projectId: string, replaceCandidates = 
     ? `正在写入候选（${changedChapterIds.length} 个章节分析期间又被修改，其事件已跳过）`
     : '正在写入候选设定、剧情线与事实摘要' })
   const candidateIds = replaceCandidates ? sql.all<{ id: string }>(`SELECT id FROM entities WHERE project_id = ? AND canon_status = 'candidate'
-    AND (json_extract(data, '$.source') = 'model-analysis' OR summary LIKE '从导入文稿中出现%')`, projectId) : []
+    AND json_extract(data, '$.tierOverride') IS NULL AND (json_extract(data, '$.source') = 'model-analysis' OR summary LIKE '从导入文稿中出现%')`, projectId) : []
+  const canonicalNames = new Map<string, string>()
+  const extracted = new Set<string>()
   const entityIdByName = new Map<string, Set<string>>()
   const indexIdentity=(name:string,id:string)=>entityIdByName.set(name,new Set([...(entityIdByName.get(name)??[]),id]))
   const uniqueIdentity=(name:string)=>{const ids=[...(entityIdByName.get(name)??[])];return ids.length===1?ids[0]:undefined}
   const ambiguousIdentities:string[]=[]
-  const normalized = (value: string) => value.trim().toLowerCase()
+  const normalized = normalizeName
+  const types = new Map<string,string>()
+  let updatedEntities = 0, facts = 0
   const degraded = result.failures.length + changedChapterIds.length > 0
   const transaction = db.transaction(() => {
     if (!degraded) candidateIds.forEach(({ id }) => {
@@ -123,48 +149,85 @@ export async function analyzeProjectData(projectId: string, replaceCandidates = 
       sql.run("DELETE FROM plotlines WHERE project_id = ? AND status = 'candidate'", projectId)
       sql.run("DELETE FROM story_facts WHERE project_id = ? AND canon_status = 'candidate'", projectId)
     }
+    // Replace only model-derived events and their candidate summaries for rescanned chapters.
+    if (onlyChapterIds && !degraded) {
+      for (const chapter of chapters) {
+        sql.run(`DELETE FROM story_facts AS f WHERE project_id=? AND source_chapter_id=? AND canon_status='candidate'
+          AND predicate='事件摘要' AND EXISTS (SELECT 1 FROM events e WHERE e.chapter_id=f.source_chapter_id
+            AND e.status='candidate' AND json_extract(e.knowledge,'$.source')='model-analysis'
+            AND e.title=f.subject AND e.summary=f.value)`, projectId, chapter.id)
+        sql.run(`DELETE FROM events WHERE project_id=? AND chapter_id=? AND status='candidate'
+          AND json_extract(knowledge,'$.source')='model-analysis'`, projectId, chapter.id)
+      }
+    }
     sql.all<{ id: string; type: string; name: string; data: string }>('SELECT id, type, name, data FROM entities WHERE project_id = ?', projectId).forEach((entity) => {
       const addName = (name: string) => (entity.type === 'character' ? characterNameVariants(name) : new Set([normalized(name)])).forEach((variant) => indexIdentity(variant, entity.id))
+      types.set(entity.id,entity.type)
+      canonicalNames.set(entity.id, entity.name)
       addName(entity.name)
-      try { const data = JSON.parse(entity.data); if (Array.isArray(data.aliases)) data.aliases.forEach((alias: unknown) => addName(String(alias))) } catch { /* legacy data may not be JSON */ }
+      aliases(cardData(entity.data).aliases).filter(n => !rolePair(n,entity.name)).forEach(addName)
     })
     for (const entity of changedChapterIds.length ? [] : result.entities) {
       const lookupNames = [entity.name, ...entity.aliases].flatMap((name) => entity.type === 'character' ? [...characterNameVariants(name)] : [normalized(name)])
-      const matchingIds=[...new Set(lookupNames.flatMap(name=>[...(entityIdByName.get(name)??[])]))]
-      const knownId=matchingIds.length===1?matchingIds[0]:undefined
+      const matchingIds = [...new Set(lookupNames.flatMap(name => [...entityIdByName.get(name) ?? []]))]
+        .filter(id => !rolePair(entity.name, canonicalNames.get(id) || '') &&
+          (types.get(id) === entity.type || normalized(canonicalNames.get(id) || '') === normalized(entity.name)))
+      const exact = matchingIds.filter(id => normalized(canonicalNames.get(id) || '') === normalized(entity.name))
+      const knownId = exact.length === 1 ? exact[0] : matchingIds.length === 1 ? matchingIds[0] : undefined
       if(matchingIds.length>1)ambiguousIdentities.push(entity.name)
       let resolvedId=knownId
       const existing = knownId ? sql.get<{ id: string; canon_status: string; data: string; summary: string }>('SELECT id, canon_status, data, summary FROM entities WHERE project_id = ? AND id = ?', projectId, knownId) : undefined
-      const priorData = existing ? (() => { try { return JSON.parse(existing.data) as Record<string, unknown> } catch { return {} } })() : {}
-      const priorAliases = Array.isArray(priorData.aliases) ? priorData.aliases.map(String) : []
-      const retainedData=priorData.source==='model-analysis'?Object.fromEntries(Object.entries(priorData).filter(([key])=>['contextScope','contextVolume','contextNearChapter','contextPriority','pinned'].includes(key))):priorData
-      const data = { ...retainedData, ...entity.data, aliases: [...new Set([...priorAliases, ...entity.aliases])], evidence: entity.evidence, source: existing && priorData.source === 'user-correction' ? 'user-correction' : 'model-analysis' }
+      const priorData = cardData(existing?.data)
+      const priorAliases = aliases(priorData.aliases)
+      const retainedData = !onlyChapterIds && !priorData.tierOverride && priorData.source === 'model-analysis'
+        ? Object.fromEntries(Object.entries(priorData).filter(([key]) => ['contextScope','contextVolume','contextNearChapter','contextPriority','pinned'].includes(key)))
+        : priorData
+      const { tierOverride: _ignored, ...modelData } = entity.data
+      const manualNPC = priorData.tierOverride === 'npc'
+      if (manualNPC) entity.summary = sceneNote(entity.summary)
+      const data = { ...retainedData, ...(manualNPC ? {} : modelData),
+        tier: priorData.tier, tierHint: entity.tier ?? characterTier(modelData.tier) ?? priorData.tierHint, tierOverride: priorData.tierOverride, aliases: [...new Set([...priorAliases, ...entity.aliases])], evidence: entity.evidence, source: existing && priorData.source === 'user-correction' ? 'user-correction' : 'model-analysis' }
       if (existing) {
         lookupNames.forEach((name) => indexIdentity(name, existing.id))
-        if (existing.canon_status === 'candidate') sql.run('UPDATE entities SET type=?, summary=?, data=?, confidence=?, updated_at=? WHERE id=?', entity.type, entity.summary, JSON.stringify(data), .8, stamp, existing.id)
+        if (existing.canon_status === 'candidate') {
+          sql.run('UPDATE entities SET type=?, summary=?, data=?, confidence=?, updated_at=? WHERE id=?',
+            entity.type, entity.summary, JSON.stringify(data), .8, stamp, existing.id)
+          if (entity.type !== 'character') refreshEntityMemory(existing.id)
+        }
       } else {
         const id = sql.id(); resolvedId=id; lookupNames.forEach((name) => indexIdentity(name, id))
         sql.run(`INSERT INTO entities VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, projectId, entity.type, entity.name, entity.summary, JSON.stringify(data), 'candidate', .8, null, stamp, stamp)
-        sql.addMemory(projectId, 'entity', id, `${entity.name}：${entity.summary}\n${JSON.stringify(data)}`, entity.summary, `${entity.name} ${entity.type}`)
+        if (entity.type !== 'character') sql.addMemory(projectId, 'entity', id, `${entity.name}：${entity.summary}\n${JSON.stringify(data)}`, entity.summary, `${entity.name} ${entity.type}`)
       }
+      if (!existing || existing.canon_status === 'candidate') updatedEntities++
       if (resolvedId) {
+        if (!existing) canonicalNames.set(resolvedId, entity.name)
+        if (!existing || existing.canon_status === 'candidate') types.set(resolvedId,entity.type)
+        if (entity.type === 'character' && (!existing || existing.canon_status === 'candidate')) extracted.add(resolvedId)
         lookupNames.forEach((name) => indexIdentity(name, resolvedId!))
         if (!existing || existing.canon_status === 'candidate') bindSources('entity',resolvedId,chapters.map(c=>c.id))
       }
     }
     const eventIds = new Map<string, string>()
     for (const event of result.events) {
-      const chapter = chapters.find((item) => item.title === event.chapterTitle || event.chapterTitle.startsWith(item.title) || item.title.startsWith(event.chapterTitle))
+      const chapter = chapters.find(item => item.title === event.chapterTitle)
+        ?? chapters.find(item => event.chapterTitle && (event.chapterTitle.startsWith(item.title) || item.title.startsWith(event.chapterTitle)))
+        ?? (chapters.length === 1 ? chapters[0] : undefined)
       if (chapter && changedTitleSet.has(chapter.title)) continue
       const id = sql.id(); eventIds.set(event.title, id)
       const order = (sql.get<{ max: number }>('SELECT COALESCE(MAX(narrative_order), 0) max FROM events WHERE project_id = ?', projectId)?.max ?? 0) + 1
       sql.run(`INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, projectId, event.title, event.summary, event.storyTime, order, 'candidate', null, chapter?.id ?? null, JSON.stringify(event.participants), event.location, event.cause, event.consequence, JSON.stringify({ source: 'model-analysis' }), stamp, stamp)
       const factExists = sql.get('SELECT id FROM story_facts WHERE project_id=? AND subject=? AND predicate=? AND value=?', projectId, event.title, '事件摘要', event.summary)
-      if (!factExists) sql.run('INSERT INTO story_facts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', sql.id(), projectId, event.title, '事件摘要', event.summary, chapter?.id ?? null, chapter ? allChapters.findIndex((item) => item.id === chapter.id) : 0, 65, 'candidate', event.consequence || event.summary, stamp, stamp)
+      if (!factExists) {
+        facts++
+        sql.run('INSERT INTO story_facts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', sql.id(), projectId, event.title, '事件摘要', event.summary, chapter?.id ?? null, chapter ? allChapters.findIndex((item) => item.id === chapter.id) : 0, 65, 'candidate', event.consequence || event.summary, stamp, stamp)
+      }
     }
     for (const plot of result.plotlines) {
-      const plotId = sql.id()
-      sql.run('INSERT INTO plotlines VALUES (?, ?, ?, ?, ?, ?, ?, ?)', plotId, projectId, plot.name, plot.type, plot.summary, plot.type === 'main' ? '#0c6f68' : '#b7613c', 'candidate', stamp)
+      const prior = onlyChapterIds && sql.get<{ id: string }>(
+        'SELECT id FROM plotlines WHERE project_id=? AND name=?', projectId, plot.name)
+      const plotId = prior?.id ?? sql.id()
+      if (!prior) sql.run('INSERT INTO plotlines (id,project_id,name,type,summary,color,status,created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', plotId, projectId, plot.name, plot.type, plot.summary, plot.type === 'main' ? '#0c6f68' : '#b7613c', 'candidate', stamp)
       plot.eventTitles.forEach((title) => { const eventId = eventIds.get(title); if (eventId) sql.run('UPDATE events SET plotline_id=? WHERE id=?', plotId, eventId) })
     }
     for (const relation of changedChapterIds.length ? [] : result.relations) {
@@ -185,6 +248,25 @@ export async function analyzeProjectData(projectId: string, replaceCandidates = 
         bindSources('relation',relationId,chapters.map(c=>c.id))
       }
     }
+    // Use the entire live book after plotlines are written, even for an incremental scan.
+    const profiles = extracted.size ? characterProfiles(projectId) : undefined
+    for (const id of extracted) {
+      const profile = profiles?.get(id)
+      if (!profile) continue
+      const row = sql.get<{ summary: string; data: string }>('SELECT summary,data FROM entities WHERE id=?', id)!
+      const data = cardData(row.data)
+      if (data.tierOverride || data.source !== 'model-analysis') { refreshEntityMemory(id); continue }
+      const compact = profile.tier === 'npc'
+      // Keep the extraction hint distinct from the live, frequency-based tier.
+      // A former POV character can become a one-off when the author revises a chapter.
+      data.tier = profile.tier
+      if (compact) {
+        const kept = Object.fromEntries(Object.entries(data).filter(([k]) =>
+          ['aliases','evidence','source','tier','tierHint','typeCorrection','pinned','lastReferencedChapter'].includes(k) || k.startsWith('context')))
+        sql.run('UPDATE entities SET summary=?,data=? WHERE id=?', sceneNote(row.summary), JSON.stringify(kept), id)
+      } else sql.run('UPDATE entities SET data=? WHERE id=?', JSON.stringify(data), id)
+      refreshEntityMemory(id)
+    }
     const failedChapterIds = new Set(result.failures.flatMap((failure) => failure.chapterIds))
     for (const chapter of chapters) {
       if (failedChapterIds.has(chapter.id)) continue // 失败批次的结果不存在，不得标记完成
@@ -196,7 +278,7 @@ export async function analyzeProjectData(projectId: string, replaceCandidates = 
     sql.run('UPDATE projects SET updated_at=? WHERE id=?', stamp, projectId)
   })
   transaction()
-  if (jobId) updateAnalysisJob(jobId, { status: degraded ? 'partial' : 'completed', stage: 'completed', progress: 100, message: degraded ? `分析完成，但 ${changedChapterIds.length} 个章节在分析期间被修改，已跳过写入；${result.failures.length} 个批次需要重试` : '分析完成', result: { entities: result.entities.length, events: result.events.length, plotlines: result.plotlines.length, relations: result.relations.length, ambiguousIdentities, batches: result.batches, failures: result.failures, changedChapterIds } })
+  if (jobId) updateAnalysisJob(jobId, { status: degraded ? 'partial' : 'completed', stage: 'completed', progress: 100, message: degraded ? `分析完成，但 ${changedChapterIds.length} 个章节在分析期间被修改，已跳过写入；${result.failures.length} 个批次需要重试` : '分析完成', result: { totalChapters: chapters.length, updatedEntities, facts, entities: result.entities.length, events: result.events.length, plotlines: result.plotlines.length, relations: result.relations.length, ambiguousIdentities, batches: result.batches, failures: result.failures, changedChapterIds } })
   return result
 }
 
@@ -212,8 +294,8 @@ function suspended(id: string) {
 }
 
 export function pumpAnalysis(projectId: string) {
-  const queue = sql.all<{ id: string; status: string; replace_candidates: number }>(
-    "SELECT id,status,replace_candidates FROM analysis_jobs WHERE project_id=? AND status IN ('queued','running') ORDER BY rowid", projectId)
+  const queue = sql.all<{ id: string; status: string; replace_candidates: number; incremental: number }>(
+    "SELECT id,status,replace_candidates,incremental FROM analysis_jobs WHERE project_id=? AND status IN ('queued','running') ORDER BY rowid", projectId)
   if (queue.some(row => row.status === 'running' && jobs.has(row.id))) return
   const row = queue.find(row => jobs.has(row.id))
   if (!row) return
@@ -221,6 +303,17 @@ export function pumpAnalysis(projectId: string) {
   updateAnalysisJob(row.id, { status: 'running', message: '正在分析' })
   if (job.started) return
   job.started = true
+  // Recheck on dequeue and after a restart. An earlier job may already have covered the edits.
+  if (row.incremental) {
+    const { ids, message } = pendingAnalysis(projectId)
+    if (!ids.length) {
+      updateAnalysisJob(row.id, { status: 'completed', stage: 'completed', progress: 100, message, result: { totalChapters: 0 } })
+      jobs.delete(row.id)
+      setImmediate(() => pumpAnalysis(projectId))
+      return
+    }
+    job.onlyChapterIds = ids
+  }
   const task = row.replace_candidates === -1 ? runSecondPassJob(row.id, projectId)
     : analyzeProjectData(projectId, Boolean(row.replace_candidates) && !job.onlyChapterIds?.length, row.id, job.onlyChapterIds)
   void task.catch(error => updateAnalysisJob(row.id, {
@@ -245,6 +338,7 @@ async function runSecondPassJob(jobId: string, projectId: string) {
     const chapters = sql.all<{ id: string; title: string; content: string }>('SELECT id, title, content FROM chapters WHERE project_id = ? AND LENGTH(TRIM(content)) > 0 ORDER BY position', projectId)
     if (!chapters.length) throw new Error('没有可复核的章节正文。')
     const second = await analyzeManuscript(chapters, {
+      knownEntities: ontologySeed(projectId),
       concurrency: 2, continueOnError: true, shouldPause: () => suspended(jobId),
       onProgress: ({ completed, total, stage }) => {
         if (!suspended(jobId) && stage === 'extracting')
@@ -267,9 +361,9 @@ async function runSecondPassJob(jobId: string, projectId: string) {
 
 // 统一的任务创建入口：导入触发、手动分析、失败重试、二次复核共用，
 // 避免 INSERT 列清单在各处漂移（曾因新增 import_revision 出现占位符数量错位）。
-export function createAnalysisJob(projectId: string, options: { status?: string; message?: string; error?: string; replaceCandidates?: boolean; stage?: string } = {}) {
+export function createAnalysisJob(projectId: string, options: { incremental?: boolean; status?: string; message?: string; error?: string; replaceCandidates?: boolean; stage?: string } = {}) {
   const revision = sql.get<{ r: number }>('SELECT import_revision r FROM projects WHERE id=?', projectId)?.r ?? 0
-  if (!options.status || options.status === 'queued') {
+  if (!options.incremental && (!options.status || options.status === 'queued')) {
     const previous = sql.all<{ id: string; status: string }>(
       "SELECT id,status FROM analysis_jobs WHERE project_id=? AND status IN ('paused','running','queued')", projectId)
     for (const row of previous) {
@@ -279,9 +373,9 @@ export function createAnalysisJob(projectId: string, options: { status?: string;
     }
   }
   const jobId = sql.id(); const stamp = sql.now()
-  sql.run(`INSERT INTO analysis_jobs (id, project_id, status, stage, progress, message, error, replace_candidates, result, created_at, updated_at, import_revision)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, jobId, projectId, options.status ?? 'queued', options.stage ?? 'queued', 0,
-    options.message ?? '等待开始', options.error ?? '', options.stage === 'second-pass' ? -1 : options.replaceCandidates ? 1 : 0, '{}', stamp, stamp, revision)
+  sql.run(`INSERT INTO analysis_jobs (id, project_id, status, stage, progress, message, error, replace_candidates, result, created_at, updated_at, import_revision, incremental)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, jobId, projectId, options.status ?? 'queued', options.stage ?? 'queued', 0,
+    options.message ?? '等待开始', options.error ?? '', options.stage === 'second-pass' ? -1 : options.replaceCandidates ? 1 : 0, '{}', stamp, stamp, revision, options.incremental ? 1 : 0)
   return jobId
 }
 

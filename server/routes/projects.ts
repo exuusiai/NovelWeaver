@@ -1,3 +1,6 @@
+import { protocols } from '../../shared/gateway.ts'
+import { headerSchema } from '../core/model-protocols.ts'
+import { readStyleAnchor, saveStyleAnchor } from '../super-agent/style.ts'
 import { policyFromRow, policyPatch, readPolicy, resolvePolicy, savePolicy } from '../planning/planning-policy.ts'
 import { maxParts, maxUnits, storedFormats } from '../../shared/formats.ts'
 import fs from 'node:fs'
@@ -5,7 +8,7 @@ import { Router } from 'express'
 import { z } from 'zod'
 import { db, sql } from '../core/db.ts'
 import { searchMemory } from '../memory/memory.ts'
-import { getGenerationCredentials, getModelStatus, normalizeBaseUrl, probeModel, setRuntimeConfig } from '../core/ai.ts'
+import { getGenerationCredentials, getModelStatus, modelCatalog, normalizeBaseUrl, probeModel, setRuntimeConfig } from '../core/ai.ts'
 import { runReview, selfAuditReviews } from '../planning/review.ts'
 import { buildDocx, buildEpub, buildMarkdown, buildTxt, manuscriptContentTypes, manuscriptExtension, type ManuscriptFormat } from '../io/exporter.ts'
 import { buildProjectExport, assembleManuscriptVolumes } from '../io/project-export.ts'
@@ -32,6 +35,7 @@ projectsRouter.post('/api/projects', (req, res) => {
     formatType: z.enum(storedFormats).optional(), format_type: z.enum(storedFormats).optional(),
     name: z.string().min(1), genre: z.string().default(''), premise: z.string().default(''),
     wordGoal: z.number().int().positive().optional(), planningPolicy: policyPatch.optional(),
+    styleAnchor: z.string().max(2000).optional(),
     plannedParts: z.number().int().positive().max(maxParts).optional(),
     unitsPerPart: z.number().int().positive().max(maxUnits).optional(),
   }).refine(b => Boolean(b.plannedParts) === Boolean(b.unitsPerPart)).parse(req.body)
@@ -47,9 +51,10 @@ projectsRouter.post('/api/projects', (req, res) => {
     sql.run('INSERT INTO projects (id,name,genre,premise,word_goal,created_at,updated_at,format_type) VALUES (?,?,?,?,?,?,?,?)',
       projectId, body.name, body.genre, body.premise, goal, stamp, stamp, body.formatType ?? body.format_type ?? 'novel')
     savePolicy(projectId, policy)
+    if (body.styleAnchor) saveStyleAnchor(projectId, body.styleAnchor)
     ensureDefaultVolume(projectId)
   })()
-  res.status(201).json({ ...requireProject(projectId), planningPolicy: policy })
+  res.status(201).json({ ...requireProject(projectId), styleAnchor: readStyleAnchor(projectId), planningPolicy: policy })
 })
 
 projectsRouter.get('/api/projects/:projectId/planning-policy', (req, res) => {
@@ -81,7 +86,7 @@ projectsRouter.get('/api/projects/:projectId', (req, res) => {
   // A preview must not create a default volume or send manuscript text.
   const volumes = req.query.view === 'review' ? volumeStats(id).map(({ id, title, chapter_count, character_count }) =>
     ({ id, title, chapter_count, character_count })) : undefined
-  res.json({ ...project, metrics, volumes, planningPolicy: readPolicy(id) })
+  res.json({ ...project, metrics, volumes, styleAnchor: readStyleAnchor(id), planningPolicy: readPolicy(id) })
 })
 
 projectsRouter.patch('/api/projects/:projectId', (req, res) => {
@@ -89,6 +94,7 @@ projectsRouter.patch('/api/projects/:projectId', (req, res) => {
     name: z.string().trim().min(1).optional(), genre: z.string().optional(), premise: z.string().optional(),
     status: z.enum(['active', 'completed']).optional(), wordGoal: z.number().int().positive().optional(),
     planningPolicy: policyPatch.optional(),
+    styleAnchor: z.string().max(2000).optional(),
   }).parse(req.body)
   const current = requireProject(req.params.projectId)
   const goal = body.wordGoal ?? body.planningPolicy?.wordGoal ?? Number(current.word_goal)
@@ -97,9 +103,10 @@ projectsRouter.patch('/api/projects/:projectId', (req, res) => {
     sql.run(`UPDATE projects SET name=?, genre=?, premise=?, status=?, word_goal=?, updated_at=? WHERE id=?`,
       body.name ?? current.name, body.genre ?? current.genre, body.premise ?? current.premise,
       body.status ?? current.status, goal, sql.now(), req.params.projectId)
+    if (body.styleAnchor !== undefined) saveStyleAnchor(req.params.projectId, body.styleAnchor)
     if (body.wordGoal !== undefined || body.planningPolicy) savePolicy(req.params.projectId, policy)
   })()
-  res.json({ ...requireProject(req.params.projectId), planningPolicy: policy })
+  res.json({ ...requireProject(req.params.projectId), styleAnchor: readStyleAnchor(req.params.projectId), planningPolicy: policy })
 })
 
 projectsRouter.delete('/api/projects/:projectId', (req, res) => {
@@ -183,6 +190,7 @@ projectsRouter.post('/api/projects/restore', asyncRoute(async (req, res) => {
 
     sql.run('UPDATE projects SET format_type=?, import_revision=?, planned_parts=?, units_per_part=? WHERE id=?',
       String(source.format_type || 'novel'), Number(source.import_revision) || 0, Number(source.planned_parts) || null, Number(source.units_per_part) || null, newId)
+    if (typeof payload.styleAnchor === 'string') saveStyleAnchor(newId, payload.styleAnchor.slice(0, 2000))
     savePolicy(newId, resolvePolicy(Number(source.word_goal) || 100000, policyPatch.parse(payload.planningPolicy ?? {})))
     insertRows('volumes', remap(payload.volumes))
     insertRows('chapters', remap(payload.chapters))
@@ -204,6 +212,12 @@ projectsRouter.post('/api/projects/restore', asyncRoute(async (req, res) => {
     insertRows('reviews', remap(payload.reviews))
     insertRows('generations', remap(payload.generations))
     insertRows('chapter_history', remap(payload.chapterHistory), { chapter_id: 'chapters' })
+    const repairPlan = (raw: unknown) => JSON.stringify(
+      z.array(z.object({ id:z.string() }).passthrough()).parse(JSON.parse(String(raw)))
+        .map(b => ({ ...b,id:regen('story_beats',b.id) })))
+    insertRows('chapter_repairs',remap(payload.chapterRepairs).map(r => ({
+      ...r,before_plan:repairPlan(r.before_plan),after_plan:repairPlan(r.after_plan),
+    })),{ history_id:'chapter_history' },false)
     insertRows('analysis_runs', remap(payload.analysisRuns))
     // 记忆 FTS 重建
     sql.run(`INSERT INTO memory_fts (id, project_id, content, summary, keywords)
@@ -221,24 +235,41 @@ projectsRouter.get('/api/projects/:projectId/search', asyncRoute(async (req, res
 }))
 
 projectsRouter.get('/api/model', (_req, res) => res.json({ ...getModelStatus(), embedding: embeddingStatus() }))
+const gatewayForm = z.object({
+  protocol: z.enum(protocols).optional(),
+  baseUrl: z.string().trim().url().refine(value => {
+    const url = new URL(value)
+    return /^https?:$/.test(url.protocol) && !url.username && !url.password && !url.search && !url.hash
+  }, '请填写不含凭据和查询参数的 HTTP(S) 服务地址。').transform(normalizeBaseUrl).optional(),
+  apiKey: z.string().trim().optional(), extraHeaders: headerSchema.optional(),
+  keyless: z.boolean().optional(), model: z.string().trim().min(1).optional(), strongModel: z.string().trim().optional(),
+  embeddingModel: z.string().optional(), clearKey: z.boolean().optional(),
+})
+function gatewayConfig(body: z.infer<typeof gatewayForm>) {
+  const current = getGenerationCredentials()
+  const baseUrl = body.baseUrl ?? current.baseUrl
+  const protocol = body.protocol ?? current.protocol
+  const changed = baseUrl !== current.baseUrl || protocol !== current.protocol
+  const keyless = body.clearKey || body.apiKey ? false : body.keyless ?? (!changed && current.keyless)
+  // Never forward a saved credential (including private custom headers) to another gateway.
+  const apiKey = body.clearKey || keyless ? '' : body.apiKey || (!changed ? current.apiKey : '')
+  const extraHeaders = body.clearKey ? {} : body.extraHeaders ?? (changed ? {} : current.extraHeaders)
+  return { protocol, baseUrl, apiKey, extraHeaders, keyless,
+    model: body.model ?? (changed ? '' : current.model),
+    strongModel: body.strongModel ?? (changed ? '' : current.strongModel) }
+}
 projectsRouter.post('/api/model', (req, res) => {
-  const body = z.object({ baseUrl: z.string().url().optional(), apiKey: z.string().optional(), model: z.string().min(1).optional(), embeddingModel: z.string().optional(), clearKey: z.boolean().optional() }).parse(req.body)
-  const next: { baseUrl?: string; apiKey?: string; model?: string } = {}
-  if (body.baseUrl !== undefined) {
-    const current = getGenerationCredentials()
-    if (current.apiKey && !body.clearKey && !body.apiKey?.trim() && normalizeBaseUrl(body.baseUrl) !== current.baseUrl)
-      return res.status(400).json({ error: '更换网关地址时请重新填写 API Key，以免将当前密钥发送到其他服务。' })
-    next.baseUrl = body.baseUrl
-  }
-  if (body.model !== undefined) next.model = body.model
-  if (body.clearKey) next.apiKey = ''
-  else if (body.apiKey?.trim()) next.apiKey = body.apiKey
-  // 先写入凭据再触发向量回填：setEmbeddingModel 会立刻 kick，需要密钥已就位
-  const status = setRuntimeConfig(next)
-  if (body.embeddingModel !== undefined) setEmbeddingModel(body.embeddingModel)
+  const body = gatewayForm.parse(req.body)
+  const config = gatewayConfig(body)
+  if (!body.clearKey && !config.apiKey && !config.keyless)
+    return res.status(400).json({ error: '请填写 API Key，更换网关时需要重新填写。本地免密服务可选择免密。' })
+  const previous = getGenerationCredentials()
+  const status = setRuntimeConfig(config)
+  if (body.clearKey || body.embeddingModel !== undefined || previous.baseUrl !== config.baseUrl || previous.protocol !== config.protocol)
+    setEmbeddingModel(body.clearKey ? '' : body.embeddingModel || '')
   res.json({ ...status, embedding: embeddingStatus() })
 })
-projectsRouter.post('/api/model/probe', asyncRoute(async (_req, res) => { res.json(await probeModel()) }))
+projectsRouter.post('/api/model/probe', asyncRoute(async (req, res) => { res.json(await probeModel(req.body?.generate === true)) }))
 // 向量化控制：作者可暂停后台发送，或手动触发一次处理
 projectsRouter.post('/api/embeddings/auto', (req, res) => {
   const body = z.object({ enabled: z.boolean() }).parse(req.body)
@@ -251,15 +282,8 @@ projectsRouter.post('/api/embeddings/backfill-now', asyncRoute(async (_req, res)
 }))
 // 拉取网关可用模型列表：用户不必猜测模型名。只读探测，不触碰运行时配置。
 projectsRouter.post('/api/model/catalog', asyncRoute(async (req, res) => {
-  const body = z.object({ baseUrl: z.string().trim().min(1), apiKey: z.string().trim().optional() }).parse(req.body)
-  const url = `${normalizeBaseUrl(body.baseUrl).replace(/\/$/, '')}/models`
-  const current = getGenerationCredentials()
-  const key = body.apiKey || (normalizeBaseUrl(body.baseUrl) === current.baseUrl ? current.apiKey : '')
-  const upstream = await fetch(url, { headers: key ? { Authorization: `Bearer ${key}` } : {}, signal: AbortSignal.timeout(8000), redirect: 'error' })
-  if (!upstream.ok) throw Object.assign(new Error(`模型列表请求失败（HTTP ${upstream.status}）`), { status: 502 })
-  const data = await upstream.json() as { data?: Array<{ id?: string }> }
-  const models = (data.data ?? []).map((item) => String(item.id || '')).filter(Boolean).sort()
-  res.json({ models })
+  const config = gatewayConfig(gatewayForm.required({ baseUrl: true }).parse(req.body))
+  res.json({ models: await modelCatalog(config) })
 }))
 
 projectsRouter.get('/api/projects/:projectId/reviews', (req, res) => {

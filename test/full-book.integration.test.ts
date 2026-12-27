@@ -21,7 +21,7 @@ it('streams mixed chapters through the real routes and saves once despite a drop
     const localFetch = globalThis.fetch
     const prompts: string[] = []
     const receipts: string[] = []
-    setRuntimeConfig({ apiKey: 'mock', baseUrl: 'https://writer.test/v1' })
+    setRuntimeConfig({ apiKey: 'mock', baseUrl: 'https://writer.test/v1', model: 'writer' })
     vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
       if (url.startsWith('/api/')) {
         const response = await localFetch(base + url, init)
@@ -78,7 +78,7 @@ it.each(['screenplay', 'game_script'] as const)('saves only rendered %s text in 
     const base = 'http://127.0.0.1:' + (server.address() as { port: number }).port
     const localFetch = globalThis.fetch
     let attempts = 0
-    setRuntimeConfig({ apiKey: 'mock', baseUrl: 'https://writer.test/v1' })
+    setRuntimeConfig({ apiKey: 'mock', baseUrl: 'https://writer.test/v1', model: 'writer' })
     vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
       if (url.startsWith('/api/')) return localFetch(base + url, init)
       expect(url).toBe('https://writer.test/v1/chat/completions')

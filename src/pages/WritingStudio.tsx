@@ -1,3 +1,5 @@
+import { arcBadges, chapterArcRoles } from '../../shared/planning'
+import { analysisPath } from '../activity-context'
 import { useDensity } from '../density-context'
 import { GuideContext, GuideRibbon } from '../components/OnboardingTour'
 import { SlopRadar, type RevisionTarget } from '../components/SlopRadar'
@@ -280,6 +282,11 @@ export function WritingStudio() {
   }, [])
 
   const wordCount = useMemo(() => draft?.content.replace(/\s/g, '').length ?? 0, [draft?.content])
+  const roles = useMemo(() => chapterArcRoles(volumes, chapters), [volumes, chapters])
+  const arcBadge = (id: string) => {
+    const role = roles.get(id)
+    return role && arcBadges[role] ? <Badge tone={role === 'finale' ? 'teal' : 'amber'}>{arcBadges[role]}</Badge> : null
+  }
   const chapterIndex = chapters.findIndex((chapter) => chapter.id === selectedId)
   const prevChapter = chapterIndex > 0 ? chapters[chapterIndex - 1] : null
   const nextChapter = chapterIndex >= 0 && chapterIndex < chapters.length - 1 ? chapters[chapterIndex + 1] : null
@@ -784,7 +791,7 @@ export function WritingStudio() {
     <div className="studio-body">
     <aside className="chapter-rail">
       <header><div><strong>{isGame ? '主线与任务节点' : isScriptFormat ? '幕与场次' : '卷与章节'}</strong><span>{bookmarkedOnly ? `${visibleChapters.length}/${chapters.length}` : chapters.length}</span></div><IconButton label="新建卷" onClick={() => setVolumeOpen(true)}><FolderPlus size={16} /></IconButton><IconButton label={bookmarkedOnly ? '显示全部章节' : '仅看书签'} className={bookmarkedOnly ? 'active' : ''} onClick={() => setBookmarkedOnly((value) => !value)}><Filter size={16} /></IconButton><IconButton label={draft ? '在当前章后新建' : '新建章节'} onClick={addChapter}><FilePlus2 size={17} /></IconButton></header>
-      <div className="chapter-rail-list volume-tree">{volumeGroups.map(({ volume, chapters: volumeChapters }) => <section key={volume.id} className="volume-group"><div className="volume-row"><button onClick={() => setCollapsedVolumes((current) => { const next = new Set(current); next.has(volume.id) ? next.delete(volume.id) : next.add(volume.id); return next })}>{collapsedVolumes.has(volume.id) ? <ChevronRight size={14} /> : <ChevronDown size={14} />}<div><strong>{volume.title}</strong><small>{volumeChapters.length} {isGame ? '个任务' : isScriptFormat ? '场' : '章'} · {Number(volume.character_count || 0).toLocaleString()} 字</small></div></button><IconButton label={`编辑${volume.title}`} onClick={() => setEditingVolume({ ...volume })}><Pencil size={13} /></IconButton></div>{!collapsedVolumes.has(volume.id) && volumeChapters.map((chapter) => <button key={chapter.id} className={`${chapter.id === selectedId ? 'active' : ''} importance-${chapter.importance}`} onClick={() => void selectChapter(chapter.id)}><span>{String(chapter.position + 1).padStart(2, '0')}</span><div><strong>{chapter.bookmarked ? <BookmarkCheck size={11} /> : null}{chapter.title}</strong><small>{chapter.content.replace(/\s/g, '').length.toLocaleString()} 字 · {chapter.pov || '未定视角'}{chapter.importance !== 'normal' ? ` · ${chapter.importance === 'critical' ? '关键' : '重要'}` : ''}</small></div><ChevronRight size={15} /></button>)}</section>)}</div>
+      <div className="chapter-rail-list volume-tree">{volumeGroups.map(({ volume, chapters: volumeChapters }) => <section key={volume.id} className="volume-group"><div className="volume-row"><button onClick={() => setCollapsedVolumes((current) => { const next = new Set(current); next.has(volume.id) ? next.delete(volume.id) : next.add(volume.id); return next })}>{collapsedVolumes.has(volume.id) ? <ChevronRight size={14} /> : <ChevronDown size={14} />}<div><strong>{volume.title}</strong><small>{volumeChapters.length} {isGame ? '个任务' : isScriptFormat ? '场' : '章'} · {Number(volume.character_count || 0).toLocaleString()} 字</small></div></button><IconButton label={`编辑${volume.title}`} onClick={() => setEditingVolume({ ...volume })}><Pencil size={13} /></IconButton></div>{!collapsedVolumes.has(volume.id) && volumeChapters.map((chapter) => <button key={chapter.id} className={`${chapter.id === selectedId ? 'active' : ''} importance-${chapter.importance}`} onClick={() => void selectChapter(chapter.id)}><span>{String(chapter.position + 1).padStart(2, '0')}</span><div><strong>{chapter.bookmarked ? <BookmarkCheck size={11} /> : null}{chapter.title}{chapter.status === 'needs_review' && ' · 待审'}</strong>{arcBadge(chapter.id)}<small>{chapter.content.replace(/\s/g, '').length.toLocaleString()} 字 · {chapter.pov || '未定视角'}{chapter.importance !== 'normal' ? ` · ${chapter.importance === 'critical' ? '关键' : '重要'}` : ''}</small></div><ChevronRight size={15} /></button>)}</section>)}</div>
     </aside>
     <div className="writing-panes" ref={panes}>
     <section className="editor-pane">
@@ -802,8 +809,8 @@ export function WritingStudio() {
                 assistantPanel.current?.scrollIntoView({ block: 'nearest' })
               })
             }}>一键写本章</Button>
-            <Badge tone={draft.status === 'revised' ? 'teal' : 'neutral'}>{draft.status === 'revised' ? '已修订' : '草稿'}</Badge>
-            {draft.content_hash && draft.content_hash !== draft.analyzed_hash && <button className="stale-chip" onClick={() => navigate('/analysis')} title="本章正文已修改，人物/事件/事实仍基于旧稿；到分析中心重新分析后解除">分析基于旧稿</button>}
+            {draft.status !== 'needs_review' && <Badge tone={draft.status === 'revised' ? 'teal' : 'neutral'}>{draft.status === 'revised' ? '已修订' : '草稿'}</Badge>}
+            {draft.content_hash && draft.content_hash !== draft.analyzed_hash && <button className="stale-chip" onClick={() => navigate(analysisPath)} title="本章正文已修改，人物/事件/事实仍基于旧稿；到分析与审查重新分析后解除">分析基于旧稿</button>}
             <span className="save-state">{saved && <><Check size={14} /> 已保存</>}</span>
           </>}
           <IconButton label="阅读设置（字号/行距/宽度）" onClick={() => setReaderOpen(true)}><Type size={17} /></IconButton>
@@ -819,9 +826,13 @@ export function WritingStudio() {
         </header>
         {focusMode && <button className="zen-exit" onClick={() => zen(false)}>退出禅模式 <kbd>Esc</kbd></button>}
         {!focusMode && <div className="editor-meta">{localDraftNotice && <div className="local-draft-notice"><span>检测到 {localDraftNotice.savedAt ? new Date(localDraftNotice.savedAt).toLocaleString('zh-CN') : ''} 的本地草稿与服务器正文不同（可能来自一次未完成的保存）。</span><Button variant="secondary" onClick={localDraftNotice.restore}>恢复本地草稿</Button><Button variant="ghost" onClick={() => { if (draft) { clearMirror(draft.id); } setLocalDraftNotice(null) }}>丢弃</Button></div>}
+          {draft.status === 'needs_review' && <div className="local-draft-notice" role="status">
+            <span>待审草稿 · 请核对读者预期、线索与保密边界。</span>
+            <Button variant="secondary" disabled={saving} onClick={() => setDraft({ ...draft,status: 'revised' })}>标记已审</Button>
+          </div>}
           <div className="chapter-heading">
             <Input className="chapter-title-input" aria-label="章节标题" value={draft.title} onChange={(event) => { setDraft({ ...draft, title: event.target.value }) }} />
-            <span className="chapter-stats">
+            <span className="chapter-stats">{arcBadge(draft.id)}
               <span>{volumes.find(v => v.id === draft.volume_id)?.title || '未分卷'} · 视角 {draft.pov || '未指定'}</span>
               {wordCount.toLocaleString()} / {draft.target_words.toLocaleString()} 字
             </span>
@@ -893,6 +904,7 @@ export function WritingStudio() {
       </div>
       <div style={{ display: copilotTab === 'super' ? 'contents' : 'none' }}>
         <SuperAgentCopilot key={JSON.stringify([draft?.id, beat?.id, formatType])} ref={superAgent}
+          finale={!!draft && roles.get(draft.id) === 'finale'}
           projectId={projectId} chapter={draft} formatType={formatType} beat={beat} newChapter={newChapter}
           prepare={prepareDraft} onCommitted={refreshAfterCommit} hasNext={Boolean(nextChapter)}
           initialSecret={guide?.secret} onRead={() => setStep(current => Math.max(current, 2))} revise={targetRevision}
@@ -911,7 +923,7 @@ export function WritingStudio() {
           {partial && <><Textarea aria-label="未核验的生成片段" rows={6} disabled={generating} value={partial} onChange={e => setPartial(e.target.value)} />
             {!generating && <Button variant="ghost" onClick={() => { setPrompt(value => value + '\n参考片段：\n' + partial); setPartial('') }}>加入要求重新生成</Button>}</>}
           <Textarea value={draft && prompt === defaultPrompt ? effectivePrompt(draft) : prompt} onChange={(event) => setPrompt(event.target.value)} rows={5} /><div className="generation-gate"><Button variant="secondary" onClick={previewContext} disabled={previewing || generating || (task !== 'prose' && !prompt.trim())}>{previewing ? <Loader2 className="spin" size={16} /> : <Eye size={16} />} {previewing ? '计算中…' : '预览生成依据'}</Button><Button onClick={generate} disabled={generating || variants.length >= 3 || (task !== 'prose' && !prompt.trim())}>{generating ? <Loader2 className="spin" size={16} /> : <Sparkles size={16} />} {generating ? '正在生成…' : variants.length >= 3 ? '已满 3 版，请先清空' : variants.length ? `再生成一版（${variantLabel(variants.length)}）` : '一键生成'}</Button></div>{generateError && <p className="generate-error">{generateError}</p>}</div>
-      {precheckIssues && precheckIssues.length > 0 && <div className="precheck-box"><header><ShieldAlert size={14} /><strong>生成前提示（{precheckIssues.length}）</strong></header><ul>{precheckIssues.slice(0, 3).map((issue, index) => <li key={index}><strong>{issue.title}</strong><span>{issue.description}</span></li>)}</ul>{precheckIssues.length > 3 && <small>其余 {precheckIssues.length - 3} 条可在审查中心查看。提示不阻止生成。</small>}</div>}
+      {precheckIssues && precheckIssues.length > 0 && <div className="precheck-box"><header><ShieldAlert size={14} /><strong>生成前提示（{precheckIssues.length}）</strong></header><ul>{precheckIssues.slice(0, 3).map((issue, index) => <li key={index}><strong>{issue.title}</strong><span>{issue.description}</span></li>)}</ul>{precheckIssues.length > 3 && <small>其余 {precheckIssues.length - 3} 条可在分析与审查查看。提示不阻止生成。</small>}</div>}
       {contextReport && <div className="context-preview"><header><strong>本次生成依据</strong><span>{contextReport.estimatedTokens.toLocaleString()} / {contextReport.tokenBudget.toLocaleString()} tokens</span></header><p>已纳入 {contextReport.included.length} 项；因预算裁剪 {contextReport.trimmed.length} 项。</p><div>{contextReport.included.slice(0, 8).map((item) => <span key={`${item.kind}-${item.label}`}>{item.label}</span>)}</div></div>}
       <div className="agent-result">{generating && !currentResult?.output ? <LoadingState label="正在整理写作建议" /> : currentResult ? <>
         {variants.length > 0 && <div className="variant-tabs">{variants.map((item, index) => <button key={index} className={index === activeVariant ? 'active' : ''} onClick={() => setActiveVariant(index)}>{variantLabel(index)}</button>)}<Button variant="ghost" className="variant-clear" onClick={discardVariants} disabled={generating}>丢弃全部</Button></div>}
@@ -947,6 +959,7 @@ export function WritingStudio() {
     {deleteOpen && draft && <Modal title="删除章节" onClose={() => setDeleteOpen(false)} footer={<><Button variant="ghost" onClick={() => setDeleteOpen(false)}>取消</Button><Button variant="danger" onClick={deleteChapter}><Trash2 size={15} /> 确认删除</Button></>}><div className="delete-confirm"><Trash2 size={24} /><p>将永久删除“<strong>{draft.title}</strong>”及其章节记忆和关联事件。其余章节会自动重新排序。</p></div></Modal>}
     {historyOpen && draft && <Modal title="历史版本" onClose={() => setHistoryOpen(false)} footer={<Button variant="ghost" onClick={() => setHistoryOpen(false)}>关闭</Button>}><div className="history-list">{historyLoading ? <p className="history-empty"><Loader2 className="spin" size={15} /> 正在读取历史版本…</p> : historyRows.length === 0 ? <p className="history-empty">还没有历史版本。正文发生实际变更并保存后会自动留档，每章最多保留 50 个版本；恢复前会先把当前内容存为新版本。</p> : historyRows.map((item) => <article key={item.id}>
             <div><strong>{item.title}</strong><small>{new Date(item.created_at).toLocaleString()} · {item.word_count.toLocaleString()} 字{item.detailed_outline ? ' · 含细纲快照' : ''}</small>
+              {item.repair_summary && <p>提纲修复前 · {item.repair_summary} 恢复时同步还原节拍约束。</p>}
               {compareWith === item.id
                 ? <DiffView left={compareBase} right={item.fullContent || item.preview} />
                 : <p>{expandedHistory === item.id ? (item.fullContent || item.preview) : item.preview}{item.preview.length >= 120 && expandedHistory !== item.id ? '…' : ''}</p>}

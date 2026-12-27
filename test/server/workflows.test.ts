@@ -48,7 +48,7 @@ async function project(plannedVolumes?: number, plannedChaptersPerVolume = 1) {
   return { projectId: row.id as string, root: '/api/projects/' + row.id }
 }
 function mockGateway(reply: (prompt: string, request: { messages: { content: string }[]; response_format: unknown; max_tokens: number }) => unknown) {
-  setRuntimeConfig({ apiKey: 'mock', baseUrl: 'https://deepseek.test/v1' })
+  setRuntimeConfig({ apiKey: 'mock', baseUrl: 'https://deepseek.test/v1', model: 'deepseek-flash' })
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
     if (url.startsWith(base)) return localFetch(url, init)
     expect(url).toBe('https://deepseek.test/v1/chat/completions')
@@ -104,8 +104,8 @@ describe('interactive generation', () => {
   })
 
   it('reports configuration without assuming verification or exposing the credential', async () => {
-    expect(defaultModel('https://api.deepseek.com', 'deepseek-chat')).toBe('deepseek-flash')
-    expect(defaultModel('http://localhost', '  ')).toBe('deepseek-flash')
+    expect(defaultModel('https://api.deepseek.com', 'deepseek-chat')).toBe('deepseek-chat')
+    expect(defaultModel('http://localhost', '  ')).toBe('')
     expect(defaultModel('https://other.test', 'chosen')).toBe('chosen')
     mockGateway(() => '')
     expect(getModelStatus()).toMatchObject({ model: 'deepseek-flash', configured: true, verifiedAt: '', lastProbeError: '' })
@@ -358,7 +358,7 @@ describe('recursive outline planning', () => {
     const [first, second] = await json(root + '/volumes')
     expect(first.id).toBe(initial.id)
     expect(await json(root + '/chapters')).toHaveLength(0)
-    const chapter = { title: '信封', purpose: '确认日期', plotlineNames: ['来信'], scenes: [{ title: '雨夜', obstacle: '黑暗' }],
+    const chapter = { title: '信封', purpose: '确认日期', exitState: '邮戳来自未来', plotlineNames: ['来信'], scenes: [{ title: '雨夜', obstacle: '黑暗' }],
       canWrite: ['邮戳'], secretConstraints: ['寄信人的身份'], targetReaderEffect: { shouldNotice: ['日期'], mustNotKnow: ['真名'] } }
     const split = (id: string) => '/api/volumes/' + id + '/split-chapters'
     mockGateway(() => ({ chapters: [chapter] }))
@@ -368,6 +368,7 @@ describe('recursive outline planning', () => {
     await json('/api/volumes/' + second.id, { summary: '海上寻找寄信人' }, 'PATCH')
     mockGateway(prompt => {
       expect(prompt).toContain('海上寻找寄信人')
+      expect(prompt).toContain('"previousExit":"邮戳来自未来"')
       expect(prompt).not.toContain(original.id)
       return { chapters: [chapter] }
     })
@@ -434,7 +435,7 @@ it('restarts a truncated writer stream without appending the partial draft or dr
   expect(events.at(-1)?.result?.prose).toBe('他把信封翻过来。邮戳上的日期比今天晚了整整七年，落款却是他自己的名字。')
 })
 
-describe('atomic full-book planning', () => {
+describe('per-volume full-book planning', () => {
   const volumes = ['回环', '出海', '归航'].map(title => ({ title, summary: title + '的细纲' }))
   it('writes all three volumes with ordered chapters, detailed outlines and associated beats', async () => {
     const { root } = await project(3, 2)
@@ -506,22 +507,23 @@ describe('atomic full-book planning', () => {
     expect(await json(root + '/volumes')).toHaveLength(2)
   })
 
-  it('does not commit early volumes when the last volume is still invalid after retry', async () => {
+  it('preserves both successful volumes and retries only the failed middle volume', async () => {
     const { root } = await project(3)
     const book = await json(root + '/outlines', { status: 'current', content: '从来信到归航' })
-    const before = await json(root + '/volumes')
     let failures = 0
     mockGateway(prompt => {
       if (prompt.includes('将全书总大纲')) return { volumes }
-      if (prompt.includes('归航的细纲')) { failures++; return { chapters: [] } }
+      if (prompt.includes('出海的细纲') && failures < 2) { failures++; return { chapters: [] } }
       return { chapters: [{ title: '来信', scenes: ['海风'] }] }
     })
-    const result = await json('/api/outlines/' + book.id + '/split-volumes', { includeChapters: true }, 'POST', 502)
-    expect(result.error).toContain('归航')
+    const result = await json('/api/outlines/' + book.id + '/split-volumes', { includeChapters: true })
+    expect(result).toMatchObject({ chapters: 2, beats: 2, failedVolumes: [{ title: '出海' }] })
     expect(failures).toBe(2)
-    expect(await json(root + '/volumes')).toEqual(before)
-    expect(await json(root + '/chapters')).toHaveLength(0)
-    expect((await json(root + '/beats')).beats).toHaveLength(0)
+    const rows = await json(root + '/chapters')
+    expect(rows.map((c: { title: string }) => c.title)).toEqual(['第1章 · 来信', '第3章 · 来信'])
+    await json('/api/volumes/' + result.failedVolumes[0].id + '/split-chapters', {})
+    expect(await json(root + '/chapters')).toMatchObject([{ id: rows[0].id }, { title: '第2章 · 来信' }, { id: rows[1].id }])
+    expect((await json(root + '/beats')).beats).toHaveLength(3)
   })
 })
 
@@ -580,6 +582,20 @@ it('never publishes unstructured script gateway responses, even if they look for
 describe('direct chapter prose', () => {
   const scene = '/api/v2/super-agent/scene-stream'
   const commit = '/api/v2/super-agent/commit'
+  it('persists an optional project voice across backup/restore and clamps excessive revision requests', async () => {
+    const { root, projectId } = await project()
+    const styleAnchor = '停顿短，视角跟随人物的手。'
+    await json(root, { styleAnchor }, 'PATCH')
+    expect((await json(root)).styleAnchor).toBe(styleAnchor)
+    const restored = await json('/api/projects/restore', await json(root + '/export'))
+    expect((await json('/api/projects/' + restored.id)).styleAnchor).toBe(styleAnchor)
+    await json(root, { styleAnchor: '' }, 'PATCH')
+    expect((await json(root)).styleAnchor).toBeUndefined()
+    mockGateway(() => '窗台上落了一只白鸟。')
+    const events = await streamEvents<any>(base + scene, { projectId, skipReader: true, maxRevisions: 5 })
+    expect(events.at(-1)).toMatchObject({ type: 'done', result: { diagnostics: { revisionCap: 2 } } })
+  })
+
   it('hydrates a beat, outline, summary or title without manual input and uses the stored format', async () => {
     const { projectId, root } = await project()
     await json(root + '/format', { formatType: 'game_script' }, 'PATCH')
@@ -620,11 +636,14 @@ describe('direct chapter prose', () => {
   it('does not block classic or task drafts for missing citation tags or optional evidence fields', async () => {
     const { projectId, root } = await project()
     const ch = await json(root + '/chapters', { title: '赶路', detailedOutline: '沿岸步行' })
+    sql.run('INSERT INTO foreshadowing VALUES (?,?,?,?,?,?,?,?)', sql.id(), projectId, '渡口的铃铛', ch.id, null, 'open', '铃舌藏着车票', sql.now())
     const body = { projectId, chapterId: ch.id, task: 'prose' }
     mockGateway(prompt => {
       const input = JSON.parse(prompt)
       expect(input.task.goal).toBe('沿岸步行')
       if (input.criteria) return { checks: input.criteria.map((name: string) => ({ name, status: 'pending', detail: '没有 [R1] 标记' })) }
+      expect(input.writerDirectives.join('\n')).toContain('【全书大结局 / 终章写作契约】')
+      expect(input.writerDirectives.join('\n')).toContain('铃舌藏着车票')
       return { kind: 'draft', text: '路边的铃铛响了。' }
     })
     for (const request of [body, { projectId, chapterId: ch.id, operation: 'continue', goal: '' }]) {
@@ -754,4 +773,186 @@ it('persists a complete million-character outline from the full-book route', asy
   const rows = await json(root + '/chapters?view=outline')
   expect(rows.map((ch: { position: number }) => ch.position)).toEqual(Array.from({ length: 336 }, (_, i) => i))
   expect(rows.reduce((sum: number, ch: { target_words: number }) => sum + ch.target_words, 0)).toBe(1008000)
+})
+
+it('incrementally extracts new and changed prose, preserves other candidates and skips unchanged text', async () => {
+  const { root } = await project()
+  const start = () => json(root + '/analysis/jobs', { incremental: true, replaceCandidates: true })
+  const run = async (count: number) => {
+    const job = await start()
+    expect(job).toMatchObject({ incremental: 1, replace_candidates: 0 })
+    await vi.waitFor(async () => expect(await json('/api/analysis/jobs/' + job.id)).toMatchObject({
+      status: 'completed', result: { totalChapters: count, facts: count },
+    }))
+  }
+  const prompts: string[] = []
+  mockGateway(prompt => {
+    if (!prompt.includes('分析以下文稿')) return { characters: [], plotlines: [] }
+    prompts.push(prompt)
+    const titles = Array.from(prompt.matchAll(/<<<章节：(.+?)>>>/g), m => m[1])
+    return {
+      entities: titles.map(name => ({ name, type: 'location',
+        summary: name === '西岸' && prompt.includes('改稿') ? '西岸已停风' : name + '港口' })),
+      events: titles.map(chapterTitle => ({ title: chapterTitle + '抵达', chapterTitle,
+        summary: chapterTitle === '西岸' && prompt.includes('改稿') ? '风停了' : '起风了' })),
+    }
+  })
+  await json(root + '/chapters', { title: '空章', content: '   ' })
+  expect(await start()).toMatchObject({ upToDate: true })
+  const first = await json(root + '/chapters', { title: '西岸', content: '第一天，船靠岸。' })
+  await json(root + '/chapters', { title: '东岸', content: '第二天，船离港。' })
+  await run(2)
+  const unchanged = (await json(root + '/facts')).find((f: { subject: string }) => f.subject === '东岸抵达')
+  expect(await start()).toMatchObject({ upToDate: true })
+  await json('/api/chapters/' + first.id, { content: '改稿，船靠岸时风停了。' }, 'PATCH')
+  await json(root + '/chapters', { title: '北岸', content: '第三天，船抵达。' })
+  await run(2)
+  expect(prompts).toHaveLength(2)
+  expect(prompts[1]).toContain('改稿')
+  expect(prompts[1]).toContain('第三天')
+  expect(prompts[1]).not.toContain('第二天')
+  expect(prompts[1]).not.toContain('空章')
+  const facts = await json(root + '/facts')
+  expect(facts).toHaveLength(3)
+  expect(facts).toContainEqual(unchanged)
+  expect(facts).toContainEqual(expect.objectContaining({ subject: '西岸抵达', value: '风停了' }))
+  expect((await json(root + '/plot')).events).toHaveLength(3)
+  const entities = await json(root + '/entities')
+  expect(entities).toHaveLength(3)
+  const west = entities.find((e: { name: string }) => e.name === '西岸')
+  expect(sql.all('SELECT summary FROM memory_chunks WHERE source_id=?', west.id)).toEqual([{ summary: '西岸已停风' }])
+  expect(await start()).toMatchObject({ upToDate: true })
+})
+
+describe('long-book corrections and context', () => {
+  it.each([true, false])('rejects overlapping/stale batches atomically and undoes cross-group links (newest first: %s)', async newestFirst => {
+    const { root, projectId } = await project()
+    const create = (name: string, aliases: string[] | string = []) => json(root + '/entities', { name, type: 'character', data: { aliases } })
+    const rain = await create('周雨桐')
+    const mother = await create('周雨桐母亲', ['周雨桐'])
+    const a = await create('林雾', ['小雾'])
+    const b = await create('小雾', '阿雾、雾妹妹')
+    const c = await create('雾儿', ['小雾'])
+    const d = await create('秦川')
+    const e = await create('秦川先生')
+    const url = root + '/entities/duplicate-suggestions'
+    const groups = await json(url)
+    expect(groups).toHaveLength(2)
+    expect(groups.some((g: { members: unknown[] }) => g.members.length === 3)).toBe(true)
+    expect(JSON.stringify(groups)).not.toContain('周雨桐')
+    const single = await json(root + '/entities/merge', { targetId: rain.id, sourceIds: [mother.id] })
+    expect(single.entity.data.aliases).toEqual(['周雨桐母亲'])
+    await json('/api/entity-edits/' + single.editId + '/undo', {})
+    const batch = [{ targetId: a.id, sourceIds: [b.id,c.id] }, { targetId: e.id, sourceIds: [d.id] }]
+    const batchURL = root + '/entities/merge-batch'
+    await json(batchURL, { groups: [batch[0], { ...batch[1], sourceIds: [b.id] }] }, 'POST', 400)
+    await json(batchURL, { groups: [batch[0], { ...batch[1], versions: { [e.id]: 'stale' } }] }, 'POST', 409)
+    await json(root + '/entities/merge', { targetId: a.id, sourceIds: [a.id] }, 'POST', 400)
+    expect(await json(root + '/entity-edits')).toHaveLength(1)
+    expect(await json(root + '/entities')).toHaveLength(7)
+    const relation = (from: string, to: string) => {
+      const id = sql.id()
+      sql.run('INSERT INTO relations(id, project_id, from_entity_id, to_entity_id, type, created_at) VALUES (?,?,?,?,?,?)',
+        id, projectId, from, to, 'friend', sql.now())
+      return id
+    }
+    const between = relation(b.id, d.id)
+    const inside = relation(b.id, c.id)
+    sql.run('INSERT INTO relation_temporal VALUES (?,?,?,?)', inside, 1, 3, '')
+    const participants = [b.id, d.id, c.id, a.id]
+    const beat = await json(root + '/beats', { title: '走访', povEntityId: b.id, participants })
+    const { results } = await json(batchURL, { groups: batch })
+    expect(results).toHaveLength(2)
+    expect(results[0].entity.data.aliases).toEqual(expect.arrayContaining(['小雾', '阿雾', '雾妹妹', '雾儿']))
+    expect(sql.get('SELECT from_entity_id,to_entity_id FROM relations WHERE id=?', between)).toEqual({ from_entity_id: a.id, to_entity_id: e.id })
+    expect(sql.get('SELECT id FROM relations WHERE id=?', inside)).toBeUndefined()
+    expect(sql.get('SELECT pov_entity_id FROM story_beats WHERE id=?', beat.id)).toEqual({ pov_entity_id: a.id })
+    expect(sql.get('SELECT id FROM memory_chunks WHERE source_id=?', b.id)).toBeUndefined()
+    await json('/api/entities/' + a.id, { summary: '合并后另行编辑' }, 'PATCH')
+    for (const { editId } of newestFirst ? [...results].reverse() : results) await json('/api/entity-edits/' + editId + '/undo', {})
+    expect(sql.get('SELECT participants FROM story_beats WHERE id=?', beat.id)).toEqual({ participants: JSON.stringify(participants) })
+    expect(sql.get('SELECT from_entity_id,to_entity_id FROM relations WHERE id=?', between)).toEqual({ from_entity_id: b.id, to_entity_id: d.id })
+    expect(sql.get('SELECT valid_from_tick FROM relation_temporal WHERE relation_id=?', inside)).toEqual({ valid_from_tick: 1 })
+    expect(sql.get('SELECT summary FROM entities WHERE id=?', a.id)).toEqual({ summary: '合并后另行编辑' })
+    expect(sql.get('SELECT pov_entity_id FROM story_beats WHERE id=?', beat.id)).toEqual({ pov_entity_id: b.id })
+    expect(sql.get('SELECT COUNT(*) n FROM memory_chunks WHERE source_id=?', b.id)).toEqual({ n: 1 })
+    await json(url + '/dismiss', { ids: [d.id, e.id] })
+    expect(await json(url)).toHaveLength(1)
+    expect(JSON.stringify(await json(url))).not.toContain('秦川')
+  })
+
+  it('handles legacy cards with null metadata and normalized text aliases in manual merges', async () => {
+    const { root } = await project()
+    const target = await json(root + '/entities', { type: 'character', name: '甲' })
+    const source = await json(root + '/entities', { type: 'character', name: '乙', data: { aliases: '二、阿乙' } })
+    sql.run("UPDATE entities SET data='null' WHERE id=?", target.id)
+    const merged = await json(root + '/entities/merge', { targetId: target.id, sourceIds: [source.id] })
+    expect(merged.entity.data.aliases).toEqual(['乙', '二','阿乙'])
+    await json('/api/entity-edits/' + merged.editId + '/undo', {})
+    expect(await json(root + '/entities')).toHaveLength(2)
+  })
+
+  it('uses live chapter frequency, plotlines and POV, filters NPCs and honors tier overrides', async () => {
+    const { root, projectId } = await project()
+    const create = (name: string, aliases: string[] = []) => json(root + '/entities', { name, type: 'character', data: { aliases } })
+    const main = await create('林东')
+    const extra = await create('秦青', ['小秦'])
+    const support = await create('阿南')
+    const other = await create('石林')
+    const first = await json(root + '/chapters', { title: '问路', content: '阿南问秦青，林东也在场。' })
+    const second = await json(root + '/chapters', { title: '过河', content: '阿南上船。' })
+    sql.run('UPDATE chapters SET pov=? WHERE id=?', '林东', first.id)
+    sql.run("INSERT INTO plotlines(id,project_id,name,type,summary,created_at) VALUES (?,?,?,'main',?,?)", sql.id(), projectId, '远行', '石林寻找遗物', sql.now())
+    const tiers = async () => Object.fromEntries((await json(root + '/entities')).map((e: { id: string; tier: string }) => [e.id,e.tier]))
+    expect(await tiers()).toEqual({ [main.id]: 'main', [extra.id]: 'npc', [support.id]: 'supporting', [other.id]: 'main' })
+    const { selectSettings, packPlanningContext } = await import('../../server/memory/context-selection.ts')
+    const settings = async (goal: string, chapterId?: string) => (await selectSettings(projectId, goal, { chapterId })).items.filter(i => i.kind === 'entity')
+    const general = await settings('继续写作')
+    expect(general.some(i => i.id === extra.id)).toBe(false)
+    expect(general.find(i => i.id === main.id)!.priority).toBeGreaterThan(general.find(i => i.id === support.id)!.priority)
+    const scene = await settings('继续写作', second.id)
+    expect(scene.find(i => i.id === support.id)!.priority).toBeGreaterThan(scene.find(i => i.id === main.id)!.priority)
+    expect(scene.some(i => i.id === extra.id)).toBe(false)
+    expect((await settings('小秦再次登场', second.id)).some(i => i.id === extra.id)).toBe(true)
+    expect((await settings('问路', first.id)).some(i => i.id === extra.id)).toBe(true)
+    expect(packPlanningContext(projectId, { audience: 'author' }, { items: [], hits: [], evidence: [], excluded: [], diagnostics: [] }, 2000).text).not.toContain('秦青')
+    await json('/api/entities/' + extra.id, { tier: 'main' }, 'PATCH')
+    expect((await tiers())[extra.id]).toBe('main')
+    await json('/api/entities/' + main.id, { tier: 'npc' }, 'PATCH')
+    expect((await tiers())[main.id]).toBe('npc')
+    await json('/api/entities/' + main.id, { tier: null }, 'PATCH')
+    expect((await tiers())[main.id]).toBe('main')
+  })
+
+  it('keeps extracted one-offs short and respects manual promotion during incremental and full scans', async () => {
+    const { root, projectId } = await project()
+    const first = await json(root + '/chapters', { title: '问路', content: '小纪为我指路。' })
+    mockGateway(() => ({
+      characters: [{ name: '小纪' }], events: [], relations: [], plotlines: [],
+      entities: [{ type: 'character', tier: 'npc', name: '小纪', summary: '码头指路的学徒。额外描述。', data: { arc: '弧光', secret: '秘密', tierOverride: 'main' } }],
+    }))
+    const { analyzeProjectData } = await import('../../server/routes/analysis-service.ts')
+    await analyzeProjectData(projectId)
+    const [card] = await json(root + '/entities')
+    expect(card).toMatchObject({ tier: 'npc', summary: '码头指路的学徒。' })
+    expect(card.data).not.toHaveProperty('secret')
+    expect(card.data).not.toHaveProperty('arc')
+    await json('/api/entities/' + card.id, { tier: 'main' }, 'PATCH')
+    await analyzeProjectData(projectId, false, undefined, [first.id])
+    await analyzeProjectData(projectId, true)
+    expect(await json(root + '/entities')).toMatchObject([{ id: card.id, tier: 'main', data: { tierOverride: 'main' } }])
+  })
+
+  it('keeps saved headers and credentials private across catalog requests and gateway changes', async () => {
+    const gateway = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ data: [{ id: 'chat' }] }))
+    vi.stubGlobal('fetch', gateway)
+    const config = { protocol: 'openai-chat', baseUrl: 'https://alpha.test/v1', apiKey: 'secret-key', extraHeaders: { 'x-access': 'secret-header' }, model: 'chat', strongModel: 'editor' }
+    const status = await json('/api/model', config)
+    expect(JSON.stringify(status)).not.toContain('secret-')
+    await json('/api/model/catalog', { baseUrl: 'https://beta.test/v1' })
+    expect(JSON.stringify(gateway.mock.calls[0])).not.toContain('secret-')
+    await json('/api/model', { baseUrl: 'https://beta.test/v1', model: 'chat' }, 'POST', 400)
+    expect((await json('/api/model', { baseUrl: 'http://localhost:11434/v1', keyless: true, model: 'local' })).configured).toBe(true)
+    expect((await json('/api/model', { clearKey: true })).configured).toBe(false)
+  })
 })

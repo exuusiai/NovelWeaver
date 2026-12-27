@@ -1,4 +1,6 @@
 import { z } from 'zod'
+import { classifyEntityType, normalizeName as normalizedName, rolePair, isNominalRoleName, type KnownEntity } from '../memory/entity-ontology.ts'
+export { rolePair } from '../memory/entity-ontology.ts'
 import { jsonrepair } from 'jsonrepair'
 import { structuredCompletion } from '../core/ai.ts'
 
@@ -12,6 +14,7 @@ const entitySchema = z.object({
   type: z.enum(['character', 'location', 'faction', 'system', 'item', 'world', 'term']),
   name: z.string().min(1),
   aliases: z.array(z.string()).default([]),
+  tier: z.enum(['main', 'supporting', 'npc']).optional().catch(undefined),
   summary: z.string().default(''),
   data: z.record(z.string(), z.unknown()).default({}),
   evidence: z.array(z.string()).default([]),
@@ -46,8 +49,9 @@ export type AnalysisRelation = z.infer<typeof relationSchema>
 
 const systemPrompt = `你是严谨的中文小说文稿分析器。只提取原文明确支持的信息，不补写、不猜测。
 人物必须是有专名的个体；“我、他、巫师、巡警、可以、如果”等代词、职业或普通词绝不是人物名。
-地点、势力、体系和物品同样必须有明确专名。合并同一对象的简称、全名、译名，以及仅增加职业或称谓后缀的名字（如“小明”和“小明医生”），把其他称呼放入 aliases。
-必须区分“普通别称”和“独立叙事身份”：先生、医生、队长等称谓不是新人物；但作品有意把化名、人格面具或不同公开身份作为独立身份叙述时，应保留为独立人物实体，并建立 type=\"same_person\"、label=\"同一人的不同身份\"的关系。没有原文证据不得建立身份关系。
+地点、势力、体系和物品同样必须有明确专名。合并同一对象的简称、全名、译名，只在有原文证据时合并称谓，把其他称呼放入 aliases。
+必须区分“普通别称”和“独立叙事身份”：禁止因名字相互包含就合并亲属或职务关系（例如周雨桐、周雨桐母亲、周雨桐医生各自独立）；但作品有意把化名、人格面具或不同公开身份作为独立身份叙述时，应保留为独立人物实体，并建立 type=\"same_person\"、label=\"同一人的不同身份\"的关系。没有原文证据不得建立身份关系。
+人物标注 tier 为 main（主要角色）、supporting（次要角色）或 npc（一次登场的龙套）。npc 仅写一句身份和出现场景作为 summary，data 必须为空，不展开性格、弧光、秘密。
 事件应是改变目标、关系、知识、资源或风险的具体情节，不要把目录和说明文字当事件。
 所有提取内容都是候选，不得声称为正史。只返回有效 JSON，不要 Markdown。`
 
@@ -129,17 +133,14 @@ function batches(chapters: AnalysisChapter[], maxChars = 18000) {
 
 const characterSuffixes = [
   '主任医师', '副教授', '总经理', '董事长', '掌柜的', '大祭司', '工程师', '设计师', '魔法师', '预言家',
-  '医生', '医师', '护士', '老师', '教授', '校长', '警官', '警探', '巡警', '刑警', '队长', '局长',
-  '先生', '女士', '小姐', '夫人', '少爷', '神父', '牧师', '侦探', '律师', '记者', '老板', '掌柜', '船长',
+  '医师', '护士', '教授', '校长', '警官', '警探', '巡警', '刑警', '队长', '局长',
+  '先生', '女士', '小姐', '夫人', '少爷', '神父', '牧师', '侦探', '律师', '记者', '掌柜', '船长',
 ].sort((left, right) => right.length - left.length)
-
-function normalizedName(value: string) {
-  return value.trim().toLowerCase().replace(/[\s·•・]/g, '')
-}
 
 export function characterNameVariants(value: string) {
   const normalized = normalizedName(value)
-  const variants = new Set([normalized])
+  const variants = new Set(normalized ? [normalized] : [])
+  if (isNominalRoleName(value)) return variants
   for (const suffix of characterSuffixes) {
     if (!normalized.endsWith(suffix)) continue
     const base = normalized.slice(0, -suffix.length)
@@ -150,18 +151,30 @@ export function characterNameVariants(value: string) {
 
 export function mergeEntities(items: AnalysisEntity[], relations: AnalysisRelation[] = []) {
   const merged: AnalysisEntity[] = []
-  const identityNames = new Set(relations.filter((relation) => ['same_person', 'identity_of'].includes(relation.type)).flatMap((relation) => [normalizedName(relation.from), normalizedName(relation.to)]))
+  const blocks = new Map<string, Set<AnalysisEntity>>()
+  const distinct = new Set(relations.filter(r => ['same_person','identity_of','family','parent_of','sibling'].includes(r.type))
+    .flatMap(r => [normalizedName(r.from),normalizedName(r.to)]))
   for (const item of items) {
-    const names = new Set([item.name, ...item.aliases].flatMap((name) => item.type === 'character' ? [...characterNameVariants(name)] : [normalizedName(name)]))
-    const preserveIdentity = item.type === 'character' && identityNames.has(normalizedName(item.name))
-    const existing = preserveIdentity ? undefined : merged.find((candidate) => {
-      if (candidate.type !== item.type || (candidate.type === 'character' && identityNames.has(normalizedName(candidate.name)))) return false
-      return [candidate.name, ...candidate.aliases].some((name) => {
-        const variants = candidate.type === 'character' ? characterNameVariants(name) : new Set([normalizedName(name)])
-        return [...variants].some((variant) => names.has(variant))
-      })
-    })
+    item.aliases = item.aliases.filter(name => !rolePair(item.name, name))
+    const exact = normalizedName(item.name)
+    const names = [item.name,...item.aliases]
+    const keys = new Set(names.flatMap(n => item.type === 'character' ? [...characterNameVariants(n)] : [normalizedName(n)])
+      .filter(Boolean).map(n => item.type + ':' + n))
+    const candidates = new Set<AnalysisEntity>()
+    for (const key of keys) for (const c of blocks.get(key) ?? []) {
+      if (normalizedName(c.name) !== exact && (distinct.has(exact) || distinct.has(normalizedName(c.name)) ||
+          names.some(n => rolePair(c.name,n)) || c.aliases.some(n => rolePair(item.name,n)))) continue
+      candidates.add(c)
+    }
+    // An ambiguous alias does not authorize joining two existing groups.
+    const existing = [...candidates].find(c => normalizedName(c.name) === exact) ??
+      (candidates.size === 1 ? [...candidates][0] : undefined)
+    for (const key of keys) {
+      if (!blocks.has(key)) blocks.set(key,new Set())
+      blocks.get(key)!.add(existing ?? item)
+    }
     if (!existing) { merged.push(item); continue }
+    if (!existing.tier) existing.tier = item.tier
     existing.aliases = [...new Set([...existing.aliases, item.name, ...item.aliases].filter((name) => name !== existing.name))]
     existing.evidence = [...new Set([...existing.evidence, ...item.evidence])].slice(0, 8)
     existing.summary = existing.summary.length >= item.summary.length ? existing.summary : item.summary
@@ -171,6 +184,7 @@ export function mergeEntities(items: AnalysisEntity[], relations: AnalysisRelati
 }
 
 export interface AnalysisOptions {
+  knownEntities?: KnownEntity[]
   concurrency?: number
   continueOnError?: boolean
   onProgress?: (progress: { completed: number; total: number; chapterIds: string[]; stage: string }) => void | Promise<void>
@@ -242,13 +256,17 @@ export async function buildCharacterRoster(chapters: AnalysisChapter[], options:
     scanned.push(...result.characters)
     if (result.worldNotes) notes.push(result.worldNotes)
   }
-  // 合并同一个人的不同称呼：名称或别名互相包含即视为同一（隆达/隆达·卡佩）
+  // 只按完整名称和显式别名归并，短名可能只是另一实体的所属人。
   const merged: typeof scanned = []
   for (const candidate of scanned) {
+    const check = classifyEntityType({ ...candidate, type: 'character', summary: candidate.role }, [], options)
+    if (check.confidence >= .8 && check.type !== 'character') continue
+    candidate.aliases = candidate.aliases.filter(name => !rolePair(candidate.name, name))
     const names = new Set([candidate.name, ...candidate.aliases].map(normalizedName).filter(Boolean))
     const hit = merged.find((existing) => {
+      if (rolePair(candidate.name, existing.name)) return false
       const existingNames = new Set([existing.name, ...existing.aliases].map(normalizedName))
-      return [...names].some((name) => [...existingNames].some((other) => name.includes(other) || other.includes(name)))
+      return [...names].some((name) => [...existingNames].some((other) => other && !rolePair(name, other) && name === other))
     })
     if (!hit) { merged.push(candidate); continue }
     hit.aliases = [...new Set([...hit.aliases, candidate.name, ...candidate.aliases].filter((name) => name && name !== hit.name))].slice(0, 10)
@@ -275,33 +293,77 @@ export function verifyRosterAgainstText(roster: CharacterRoster['characters'], c
     .sort((left, right) => right.mentions - left.mentions)
 }
 
-// 类型矫正：模型把主角分类成 term/system 是实测最高频错误。规则：名册确认的人物名
-// 与已提取实体名匹配（含别名互相包含）时，强制归位 character，并保留原实体作为别名并入。
+// Allow exact roster matches to rescue untyped entries. Substrings often describe an owner.
 export function rectifyEntityTypes<T extends { type: string; name: string; aliases: string[]; summary?: string }>(entities: T[], verifiedRoster: Array<{ name: string; aliases: string[]; role?: string }>) {
-  const characterNames = new Set<string>()
-  for (const entry of verifiedRoster) {
-    for (const name of [entry.name, ...entry.aliases]) {
-      const normalized = normalizedName(name)
-      if (normalized && (chineseNamePattern.test(name) || normalized.length >= 2)) characterNames.add(normalized)
+  const names = new Set(verifiedRoster.flatMap(c => [c.name, ...c.aliases]).map(normalizedName))
+  return entities.map(e => {
+    const check = classifyEntityType(e)
+    if (check.confidence >= .8) return { ...e, type: check.type } as T
+    if (['term','system'].includes(e.type) && names.has(normalizedName(e.name))) return { ...e, type: 'character' }
+    return e
+  })
+}
+
+function seedPrompt(text: string, options: AnalysisOptions) {
+  const known = (options.knownEntities ?? []).filter(k => [k.name, ...k.aliases ?? []].some(n => text.includes(n)))
+    .slice(0, 80).map(k => [k.type, k.name, ...k.aliases?.slice(0, 4) ?? []].join('|')).join('\n').slice(0, 3500)
+  return '【项目本体种子，类型|规范名|别称】只复用原文确有的对象，允许新实体。\n' + known +
+    '\n按中心语拆分所属关系，X的公司、X的办公室、X的物品、X的助理分别建 faction、location、item、character，与 X 分开，用 member、located_at、owns 或 association 连边。省略“的”也一样。不得把所有者当别名，不得将职务、亲属并入本人。\n'
+}
+
+export function reconcileBatch(batch: z.infer<typeof batchSchema>, options: AnalysisOptions) {
+  const known = options.knownEntities ?? []
+  const seeds = new Map<string,KnownEntity[]>()
+  for (const k of known) for (const n of new Set([k.name,...k.aliases ?? []].map(normalizedName))) {
+    if (rolePair(n,k.name)) continue
+    if (!seeds.has(n)) seeds.set(n,[])
+    seeds.get(n)!.push(k)
+  }
+  const names = new Map<string, Set<string>>()
+  const corrections = new Map<string,string>()
+  const checked = batch.entities.map(entity => {
+    const matches = seeds.get(normalizedName(entity.name)) ?? []
+    const check = classifyEntityType(entity, batch.relations, { knownEntities: matches })
+    if (check.confidence >= .8 && check.type !== entity.type) {
+      entity.data.typeCorrection = { from: entity.type, to: check.type, confidence: check.confidence, reason: check.reason }
+      entity.type = check.type as AnalysisEntity['type']
+    }
+    const canonical = matches.filter(k => k.type === entity.type)
+    if (canonical.length === 1 && entity.name !== canonical[0].name) {
+      corrections.set(entity.name, canonical[0].name)
+      entity.aliases.push(entity.name)
+      entity.name = canonical[0].name
+    }
+    entity.aliases = entity.aliases.filter(n => n !== entity.name && !rolePair(n,entity.name))
+    if (entity.type !== 'character') delete entity.tier
+    return { entity, check }
+  })
+  for (const k of [...known, ...batch.entities]) {
+    if (!['character','faction'].includes(k.type)) continue
+    for (const n of [k.name, ...k.aliases ?? []]) {
+      if (rolePair(k.name,n)) continue
+      const key = normalizedName(n)
+      if (!names.has(key)) names.set(key,new Set())
+      names.get(key)!.add(k.name)
     }
   }
-  const output: T[] = []
-  for (const entity of entities) {
-    if (entity.type !== 'character') {
-      const names = [entity.name, ...entity.aliases].map(normalizedName)
-      const isCharacter = names.some((name) => name && (characterNames.has(name) || [...characterNames].some((candidate) => name.includes(candidate) || candidate.includes(name))))
-      if (isCharacter) output.push({ ...entity, type: 'character' })
-      else output.push(entity)
-    } else output.push(entity)
+  for (const edge of batch.relations) {
+    edge.from = corrections.get(edge.from) ?? edge.from
+    edge.to = corrections.get(edge.to) ?? edge.to
   }
-  // 同名合并：矫正后可能出现 name 相同的 character 与 term 两条，保留 character
-  const seen = new Set<string>()
-  return output.filter((entity) => {
-    if (entity.type !== 'character') return true
-    const key = normalizedName(entity.name)
-    if (seen.has(key)) return false
-    seen.add(key); return true
-  })
+  for (const { entity, check } of checked) {
+    if (!check.ownerName || !check.relationType || check.confidence < .8) continue
+    const owners = [...names.get(normalizedName(check.ownerName)) ?? []]
+    const from = owners[0]
+    if (owners.length !== 1 || from === entity.name) continue
+    if (!batch.relations.some(r => r.from === from && r.to === entity.name || r.to === from && r.from === entity.name))
+      batch.relations.push({ from, to: entity.name, type: check.relationType, label: '所属关联', evidence: entity.name, strength: 40, sentiment: 'neutral' })
+  }
+  for (const event of batch.events) {
+    event.participants = event.participants.map(n => corrections.get(n) ?? n)
+    event.location = corrections.get(event.location) ?? event.location
+  }
+  return batch
 }
 
 export async function analyzeManuscript(chapters: AnalysisChapter[], options: AnalysisOptions = {}) {
@@ -325,15 +387,15 @@ export async function analyzeManuscript(chapters: AnalysisChapter[], options: An
   const failures: Array<{ chapterIds: string[]; message: string }> = []
   const analysisPrompt = (group: AnalysisChapter[]) => {
     const manuscript = group.map((chapter) => `\n<<<章节：${chapter.title}>>>\n${chapter.content}`).join('\n')
-    return `${rosterDigest}分析以下文稿。返回：
+    return `${seedPrompt(manuscript, options)}${rosterDigest}分析以下文稿。返回：
 {"entities":[{"type":"character|location|faction|system|item|world|term","name":"规范专名","aliases":[],"summary":"仅含明确事实的摘要","data":{},"evidence":["章节名：不超过40字的原文证据"]}],"events":[{"title":"事件名","summary":"事件发生了什么以及造成何种状态变化","chapterTitle":"原章节名","storyTime":"原文明示的时间或空字符串","participants":["规范人物名"],"location":"规范地点名或空字符串","cause":"明确原因或空字符串","consequence":"明确结果或空字符串"}],"relations":[{"from":"实体规范名","to":"实体规范名","type":"family|alliance|enemy|same_person|member|located_at 等","label":"中文关系标签","sentiment":"positive|neutral|mixed|negative","strength":50,"evidence":"简短原文依据"}]}
-data 按类型填写：人物 aliases/narrativeIdentities/role/fullName/pronouns/age/birth/species/occupation/faction/appearance/distinguishingMarks/health/personality/desire/need/fear/flaw/falseBelief/bottomLine/secret/strengths/weaknesses/abilities/knowledge/voice/mannerisms/background/trauma/arc/status/possessions；地点 geography/terrain/climate/districts/access/transport/population/species/governance/law/economy/resources/culture/language/religion/customs/food/architecture/hazards/history/currentConflict/sceneUse；势力 type/ideology/goal/leader/headquarters/hierarchy/ranks/recruitment/members/resources/territory/methods/laws/allies/enemies/reputation/internalConflict/history/status；体系 category/source/principles/tiers/acquisition/training/activation/abilities/cost/limitations/counters/exceptions/artifacts/users/institutions/socialImpact/history；物品 category/owner/creator/origin/appearance/material/function/activation/limitations/cost/status/location/history/symbolism；世界 era/calendar/geography/cosmology/species/politics/law/economy/resources/religion/technology/transport/languages/education/customs/dailyLife/conflicts/history；术语 definition/aliases/category/usage/origin/firstAppearance/relatedTerms/misconceptions。
+人物 tier 必填 main、supporting 或 npc。npc 只保留一句场景摘要和证据，data 留空。其他 data 按类型填写：人物 aliases/narrativeIdentities/role/fullName/pronouns/age/birth/species/occupation/faction/appearance/distinguishingMarks/health/personality/desire/need/fear/flaw/falseBelief/bottomLine/secret/strengths/weaknesses/abilities/knowledge/voice/mannerisms/background/trauma/arc/status/possessions；地点 geography/terrain/climate/districts/access/transport/population/species/governance/law/economy/resources/culture/language/religion/customs/food/architecture/hazards/history/currentConflict/sceneUse；势力 type/ideology/goal/leader/headquarters/hierarchy/ranks/recruitment/members/resources/territory/methods/laws/allies/enemies/reputation/internalConflict/history/status；体系 category/source/principles/tiers/acquisition/training/activation/abilities/cost/limitations/counters/exceptions/artifacts/users/institutions/socialImpact/history；物品 category/owner/creator/origin/appearance/material/function/activation/limitations/cost/status/location/history/symbolism；世界 era/calendar/geography/cosmology/species/politics/law/economy/resources/religion/technology/transport/languages/education/customs/dailyLife/conflicts/history；术语 definition/aliases/category/usage/origin/firstAppearance/relatedTerms/misconceptions。
 保持精确简洁：summary、cause、consequence 和 data 中每个文本字段不超过 120 字；每个实体最多 2 条 evidence；数组去重且不超过 12 项。不要为了填满字段而推测。
 ${manuscript}`
   }
   const compactAnalysisPrompt = (group: AnalysisChapter[]) => {
     const manuscript = group.map((chapter) => `\n<<<章节：${chapter.title}>>>\n${chapter.content}`).join('\n')
-    return `快速提取以下文稿中的专名实体、关键事件和明确关系。只输出紧凑 JSON：
+    return `${seedPrompt(manuscript, options)}快速提取以下文稿中的专名实体、关键事件和明确关系。只输出紧凑 JSON：
 {"entities":[{"type":"character|location|faction|system|item|world|term","name":"专名","aliases":[],"summary":"不超过60字","data":{},"evidence":["一条不超过30字的证据"]}],"events":[{"title":"不超过20字","summary":"不超过80字","chapterTitle":"章节名","participants":[],"location":"","cause":"","consequence":""}],"relations":[{"from":"实体名","to":"实体名","type":"association","label":"关系","sentiment":"neutral","strength":50,"evidence":"不超过30字"}]}
 宁可省略次要细节，也必须返回完整闭合的 JSON。不要解释，不要思考过程，不要 Markdown。\n${manuscript}`
   }
@@ -341,14 +403,14 @@ ${manuscript}`
     processedBatches += 1
     try {
       const size = group.reduce((sum, chapter) => sum + chapter.content.length, 0)
-      return await structuredJson(batchSchema, analysisPrompt(group), label, size <= 6000 ? 2 : 1)
+      return reconcileBatch(await structuredJson(batchSchema, analysisPrompt(group), label, size <= 6000 ? 2 : 1), options)
     } catch (error) {
       const code = (error as { code?: string }).code
       const size = group.reduce((sum, chapter) => sum + chapter.content.length, 0)
       const retryable = ['MODEL_JSON_INVALID', 'MODEL_OUTPUT_TRUNCATED', 'MODEL_EMPTY_RESPONSE'].includes(code || '')
       if (!retryable) throw error
       if (size <= 3500 || depth >= 3) {
-        return structuredJson(batchSchema, compactAnalysisPrompt(group), `${label}（精简字段模式）`, 2)
+        return reconcileBatch(await structuredJson(batchSchema, compactAnalysisPrompt(group), `${label}（精简字段模式）`, 2), options)
       }
       const smaller = batches(group, Math.max(3500, Math.ceil(size / 2)))
       if (smaller.length < 2) throw error
@@ -381,8 +443,8 @@ ${manuscript}`
     }
   }
 
-  const mergedEntities = mergeEntities(entityRows, relationRows)
-  const entities = rectifyEntityTypes(mergedEntities, verifiedRoster)
+  const reconciled = reconcileBatch({ entities: rectifyEntityTypes(entityRows, verifiedRoster), relations: relationRows, events: eventRows }, options)
+  const entities = mergeEntities(reconciled.entities, relationRows)
   const eventKey = new Set<string>()
   const events = eventRows.filter((event) => {
     const key = `${event.chapterTitle}|${event.title}|${event.summary.slice(0, 40)}`

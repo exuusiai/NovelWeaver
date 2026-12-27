@@ -1,7 +1,10 @@
+import { applyAudit, selection, semanticAudit, undoAudit } from './entity-audit.ts'
 import { Router } from 'express'
 import { z } from 'zod'
 import { db, sql } from '../core/db.ts'
-import { characterNameVariants } from '../io/analyzer.ts'
+import { aliases, tiers } from '../../shared/characters.ts'
+import { cardData, characterProfiles } from '../core/characters.ts'
+import { duplicateGroups, dismissGroup, mergeGroup, mergeGroups, undoMerge } from './entity-merge.ts'
 import { decodeRow, recordEntityEdit, refreshEntityMemory, requireProject, snapshotEntity } from './helpers.ts'
 
 export const worldRouter = Router()
@@ -16,49 +19,61 @@ worldRouter.get('/api/projects/:projectId/entities', (req, res) => {
   const type = typeof req.query.type === 'string' ? req.query.type : ''
   const rows = type ? sql.all<Record<string, unknown>>('SELECT * FROM entities WHERE project_id = ? AND type = ? ORDER BY name', req.params.projectId, type)
     : sql.all<Record<string, unknown>>('SELECT * FROM entities WHERE project_id = ? ORDER BY type, name', req.params.projectId)
-  res.json(rows.map(decodeRow))
+  const profiles = characterProfiles(req.params.projectId)
+  res.json(rows.map(row => {
+    const profile = profiles.get(String(row.id))
+    return { ...decodeRow(row), data: cardData(row.data), tier: profile?.tier, mentions: profile?.mentions, chapterCount: profile?.chapters, salience: profile?.salience, volumeDispersion: profile?.volumeDispersion }
+  }))
+})
+
+worldRouter.get('/api/projects/:projectId/entities/semantic-audit', (req, res) => {
+  requireProject(req.params.projectId)
+  res.json(semanticAudit(req.params.projectId))
+})
+
+worldRouter.post('/api/projects/:projectId/entities/semantic-audit/apply', (req, res) => {
+  requireProject(req.params.projectId)
+  res.json(applyAudit(req.params.projectId,selection.parse(req.body)))
 })
 
 worldRouter.get('/api/projects/:projectId/entities/duplicate-suggestions', (req, res) => {
   requireProject(req.params.projectId)
-  const characters = sql.all<{ id: string; name: string; data: string }>("SELECT id, name, data FROM entities WHERE project_id=? AND type='character' ORDER BY name", req.params.projectId)
-  const suggestions: Array<{ leftId: string; leftName: string; rightId: string; rightName: string; reason: string }> = []
-  for (let leftIndex = 0; leftIndex < characters.length; leftIndex += 1) {
-    const left = characters[leftIndex]
-    const leftData = (() => { try { return JSON.parse(left.data) as Record<string, unknown> } catch { return {} } })()
-    const leftNames = [left.name, ...(Array.isArray(leftData.aliases) ? leftData.aliases.map(String) : [])]
-    const leftVariants = new Set(leftNames.flatMap((name) => [...characterNameVariants(name)]))
-    for (let rightIndex = leftIndex + 1; rightIndex < characters.length; rightIndex += 1) {
-      const right = characters[rightIndex]
-      const rightData = (() => { try { return JSON.parse(right.data) as Record<string, unknown> } catch { return {} } })()
-      const rightNames = [right.name, ...(Array.isArray(rightData.aliases) ? rightData.aliases.map(String) : [])]
-      if (rightNames.flatMap((name) => [...characterNameVariants(name)]).some((name) => leftVariants.has(name))) {
-        suggestions.push({ leftId: left.id, leftName: left.name, rightId: right.id, rightName: right.name, reason: '名称仅有职业/称谓差异，或别称发生重合' })
-      }
-    }
-  }
-  res.json(suggestions)
+  res.json(duplicateGroups(req.params.projectId))
+})
+
+worldRouter.post('/api/projects/:projectId/entities/duplicate-suggestions/dismiss', (req, res) => {
+  requireProject(req.params.projectId)
+  const { ids } = z.object({ ids: z.array(z.string()).min(2) }).parse(req.body)
+  dismissGroup(req.params.projectId, ids)
+  res.json({ ok: true })
 })
 
 worldRouter.post('/api/projects/:projectId/entities', (req, res) => {
   requireProject(req.params.projectId)
-  const body = z.object({ type: z.string().min(1), name: z.string().min(1), summary: z.string().default(''), data: z.record(z.string(), z.unknown()).default({}), canonStatus: z.string().default('canon') }).parse(req.body)
+  const body = z.object({ tier: z.enum(tiers).optional(), type: z.string().min(1), name: z.string().trim().min(1), summary: z.string().default(''), data: z.record(z.string(), z.unknown()).default({}), canonStatus: z.string().default('canon') }).parse(req.body)
+  if (body.type === 'character' && body.tier) body.data.tierOverride = body.tier
+  if ('aliases' in body.data) body.data.aliases = aliases(body.data.aliases)
   const entityId = sql.id(); const stamp = sql.now()
   sql.run(`INSERT INTO entities VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, entityId, req.params.projectId, body.type,
     body.name, body.summary, JSON.stringify(body.data), body.canonStatus, 1, null, stamp, stamp)
   sql.addMemory(req.params.projectId, 'entity', entityId, `${body.name}：${body.summary}\n${JSON.stringify(body.data)}`, body.summary, `${body.name} ${body.type}`)
-  res.status(201).json(decodeRow(sql.get<Record<string, unknown>>('SELECT * FROM entities WHERE id = ?', entityId)!))
+  res.status(201).json({ ...decodeRow(snapshotEntity(entityId)!), tier: characterProfiles(req.params.projectId).get(entityId)?.tier })
 })
 
 worldRouter.patch('/api/entities/:entityId', (req, res) => {
   const current = sql.get<Record<string, unknown>>('SELECT * FROM entities WHERE id = ?', req.params.entityId)
   if (!current) return res.status(404).json({ error: '设定不存在。' })
-  const body = z.object({ expectedUpdatedAt: z.string().optional(), type: z.string().optional(), name: z.string().optional(), summary: z.string().optional(), data: z.record(z.string(), z.unknown()).optional(), canonStatus: z.string().optional(), confidence: z.number().min(0).max(1).optional() }).parse(req.body)
+  const body = z.object({ tier: z.enum(tiers).nullable().optional(), expectedUpdatedAt: z.string().optional(), type: z.string().optional(), name: z.string().optional(), summary: z.string().optional(), data: z.record(z.string(), z.unknown()).optional(), canonStatus: z.string().optional(), confidence: z.number().min(0).max(1).optional() }).parse(req.body)
   if (body.expectedUpdatedAt && body.expectedUpdatedAt !== current.updated_at)
     return res.status(409).json({ error: '设定已修改，请刷新后检查最新内容。' })
+  const data = body.data ?? cardData(current.data)
+  if ('aliases' in data) data.aliases = aliases(data.aliases)
+  if (body.tier === null) delete data.tierOverride
+  else if (body.tier) data.tierOverride = body.tier
+  else if (cardData(current.data).tierOverride) data.tierOverride = cardData(current.data).tierOverride
   sql.run(`UPDATE entities SET type=?, name=?, summary=?, data=?, canon_status=?, confidence=?, updated_at=? WHERE id=?`,
     body.type ?? current.type, body.name ?? current.name, body.summary ?? current.summary,
-    body.data ? JSON.stringify(body.data) : current.data, body.canonStatus ?? current.canon_status,
+    JSON.stringify(data), body.canonStatus ?? current.canon_status,
     body.confidence ?? current.confidence, sql.now(), req.params.entityId)
   // 记忆一致性：作者改完人物卡，AI 必须立刻读到新资料。
   // 废弃的设定从检索记忆移除（不再喂给模型）；其余状态重建记忆。
@@ -69,7 +84,8 @@ worldRouter.patch('/api/entities/:entityId', (req, res) => {
   } else {
     refreshEntityMemory(req.params.entityId)
   }
-  res.json(decodeRow(sql.get<Record<string, unknown>>('SELECT * FROM entities WHERE id = ?', req.params.entityId)!))
+  const entity = decodeRow(snapshotEntity(req.params.entityId)!)
+  res.json({ ...entity, tier: characterProfiles(String(current.project_id)).get(req.params.entityId)?.tier })
 })
 
 worldRouter.delete('/api/entities/:entityId', (req, res) => {
@@ -84,57 +100,47 @@ worldRouter.delete('/api/entities/:entityId', (req, res) => {
 
 worldRouter.get('/api/projects/:projectId/entity-edits', (req, res) => {
   requireProject(req.params.projectId)
-  res.json(sql.all<Record<string, unknown>>('SELECT * FROM entity_edits WHERE project_id = ? ORDER BY created_at DESC LIMIT 30', req.params.projectId).map(decodeRow))
+  res.json(sql.all<Record<string, unknown>>('SELECT id,action,target_id,payload,undone,created_at FROM entity_edits WHERE project_id = ? ORDER BY rowid DESC', req.params.projectId).map(decodeRow))
 })
 
 worldRouter.post('/api/entities/:entityId/rename', (req, res) => {
   const current = snapshotEntity(req.params.entityId)
   if (!current) return res.status(404).json({ error: '设定不存在。' })
   const body = z.object({ name: z.string().min(1), aliases: z.array(z.string()).default([]) }).parse(req.body)
-  const data = JSON.parse(String(current.data || '{}')) as Record<string, unknown>; const oldName = String(current.name)
-  data.aliases = [...new Set([...(Array.isArray(data.aliases) ? data.aliases.map(String) : []), oldName, ...body.aliases])].filter((name) => name && name !== body.name)
-  const editId = recordEntityEdit(String(current.project_id), 'rename', req.params.entityId, { entity: current }, { oldName, newName: body.name })
-  sql.run('UPDATE entities SET name=?, data=?, updated_at=? WHERE id=?', body.name, JSON.stringify(data), sql.now(), req.params.entityId); refreshEntityMemory(req.params.entityId)
+  const data = cardData(current.data); const oldName = String(current.name)
+  data.aliases = [...new Set([...aliases(data.aliases), oldName, ...body.aliases])].filter((name) => name && name !== body.name)
+  const editId = db.transaction(() => {
+    sql.run('UPDATE entities SET name=?, data=?, updated_at=? WHERE id=?', body.name, JSON.stringify(data), sql.now(), req.params.entityId)
+    refreshEntityMemory(req.params.entityId)
+    return recordEntityEdit(String(current.project_id), 'rename', req.params.entityId, { entity: current }, { oldName, newName: body.name })
+  })()
   res.json({ entity: decodeRow(snapshotEntity(req.params.entityId)!), editId })
 })
 
 worldRouter.post('/api/projects/:projectId/entities/merge', (req, res) => {
   const projectId = String(req.params.projectId); requireProject(projectId)
-  const body = z.object({ targetId: z.string(), sourceIds: z.array(z.string()).min(1) }).parse(req.body)
-  const ids = [...new Set([body.targetId, ...body.sourceIds])]
-  const entities = ids.map(snapshotEntity).filter(Boolean) as Record<string, unknown>[]
-  if (entities.length !== ids.length || entities.some((entity) => entity.project_id !== projectId)) return res.status(400).json({ error: '合并对象无效或不属于当前项目。' })
-  const target = entities.find((entity) => entity.id === body.targetId)!; const sources = entities.filter((entity) => entity.id !== body.targetId)
-  const relations = sql.all<Record<string, unknown>>(`SELECT * FROM relations WHERE project_id = ? AND (from_entity_id IN (${ids.map(() => '?').join(',')}) OR to_entity_id IN (${ids.map(() => '?').join(',')}))`, projectId, ...ids, ...ids)
-  const targetData = JSON.parse(String(target.data || '{}')) as Record<string, unknown>; const aliases = new Set<string>(Array.isArray(targetData.aliases) ? targetData.aliases.map(String) : [])
-  sources.forEach((source) => { aliases.add(String(source.name)); try { const data = JSON.parse(String(source.data || '{}')); if (Array.isArray(data.aliases)) data.aliases.forEach((alias: unknown) => aliases.add(String(alias))) } catch { /* ignore invalid legacy data */ } })
-  targetData.aliases = [...aliases].filter((alias) => alias !== target.name)
-  const editId = recordEntityEdit(projectId, 'merge', body.targetId, { entities, relations }, { targetId: body.targetId, sourceIds: sources.map((source) => source.id) })
-  db.transaction(() => {
-    sql.run('UPDATE entities SET data=?, updated_at=? WHERE id=?', JSON.stringify(targetData), sql.now(), body.targetId)
-    sources.forEach((source) => {
-      sql.run('UPDATE relations SET from_entity_id=? WHERE from_entity_id=?', body.targetId, source.id); sql.run('UPDATE relations SET to_entity_id=? WHERE to_entity_id=?', body.targetId, source.id)
-      sql.run('DELETE FROM relations WHERE project_id=? AND from_entity_id=to_entity_id', projectId)
-      const memoryIds = sql.all<{ id: string }>('SELECT id FROM memory_chunks WHERE source_type=? AND source_id=?', 'entity', source.id); memoryIds.forEach(({ id }) => sql.run('DELETE FROM memory_fts WHERE id=?', id)); sql.run('DELETE FROM memory_chunks WHERE source_type=? AND source_id=?', 'entity', source.id); sql.run('DELETE FROM entities WHERE id=?', source.id)
-    })
-    const duplicates = sql.all<{ id: string }>(`SELECT r1.id FROM relations r1 JOIN relations r2 ON r1.project_id=r2.project_id AND r1.from_entity_id=r2.from_entity_id AND r1.to_entity_id=r2.to_entity_id AND r1.type=r2.type AND r1.id>r2.id WHERE r1.project_id=?`, projectId)
-    duplicates.forEach(({ id }) => sql.run('DELETE FROM relations WHERE id=?', id)); refreshEntityMemory(body.targetId)
-  })()
-  res.json({ entity: decodeRow(snapshotEntity(body.targetId)!), editId })
+  res.json(mergeGroups(projectId, [mergeGroup.parse(req.body)])[0])
+})
+
+worldRouter.post('/api/projects/:projectId/entities/merge-batch', (req, res) => {
+  const projectId = req.params.projectId
+  requireProject(projectId)
+  const { groups } = z.object({ groups: z.array(mergeGroup).min(1) }).parse(req.body)
+  res.json({ results: mergeGroups(projectId, groups) })
 })
 
 worldRouter.post('/api/entities/:entityId/split', (req, res) => {
   const current = snapshotEntity(req.params.entityId)
   if (!current) return res.status(404).json({ error: '设定不存在。' })
   const body = z.object({ name: z.string().min(1), type: z.string().optional(), summary: z.string().default(''), aliases: z.array(z.string()).default([]), linkAsIdentity: z.boolean().default(false) }).parse(req.body)
-  const newId = sql.id(); const stamp = sql.now(); const data = JSON.parse(String(current.data || '{}')) as Record<string, unknown>
-  const existingAliases = Array.isArray(data.aliases) ? data.aliases.map(String) : []; data.aliases = existingAliases.filter((alias) => alias !== body.name && !body.aliases.includes(alias))
-  const editId = recordEntityEdit(String(current.project_id), 'split', req.params.entityId, { entity: current }, { createdIds: [newId] })
-  db.transaction(() => {
+  const newId = sql.id(); const stamp = sql.now(); const data = cardData(current.data)
+  const existingAliases = aliases(data.aliases); data.aliases = existingAliases.filter((alias) => alias !== body.name && !body.aliases.includes(alias))
+  const editId = db.transaction(() => {
     sql.run('UPDATE entities SET data=?, updated_at=? WHERE id=?', JSON.stringify(data), stamp, req.params.entityId)
     sql.run('INSERT INTO entities VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', newId, current.project_id, body.type || current.type, body.name, body.summary, JSON.stringify({ aliases: body.aliases, source: 'user-correction' }), 'canon', 1, current.source_chapter_id || null, stamp, stamp)
     if (body.linkAsIdentity) sql.run('INSERT INTO relations (id,project_id,from_entity_id,to_entity_id,type,label,sentiment,strength,valid_from,valid_to,created_at,canon_status,evidence,updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', sql.id(), current.project_id, req.params.entityId, newId, 'same_person', '同一人的不同身份', 'neutral', 100, '', '', stamp, 'canon', '作者拆分', stamp)
     refreshEntityMemory(req.params.entityId); refreshEntityMemory(newId)
+    return recordEntityEdit(String(current.project_id), 'split', req.params.entityId, { entity: current }, { createdIds: [newId], label: body.name })
   })()
   res.status(201).json({ entity: decodeRow(snapshotEntity(newId)!), editId })
 })
@@ -145,11 +151,10 @@ worldRouter.post('/api/entity-edits/:editId/undo', (req, res) => {
   if (edit.undone) return res.status(409).json({ error: '这次修订已经撤销。' })
   const decoded = decodeRow(edit); const snapshot = decoded.snapshot as { entity?: Record<string, unknown>; entities?: Record<string, unknown>[]; relations?: Record<string, unknown>[] }; const payload = decoded.payload as { createdIds?: string[] }
   db.transaction(() => {
-    if (edit.action === 'merge' && snapshot.entities) {
-      const ids = snapshot.entities.map((entity) => String(entity.id)); ids.forEach((id) => { sql.run('DELETE FROM relations WHERE from_entity_id=? OR to_entity_id=?', id, id); sql.run('DELETE FROM entities WHERE id=?', id) })
-      snapshot.entities.forEach((entity) => sql.run('INSERT INTO entities VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', entity.id, entity.project_id, entity.type, entity.name, entity.summary, entity.data, entity.canon_status, entity.confidence, entity.source_chapter_id, entity.created_at, entity.updated_at))
-      snapshot.relations?.forEach((relation) => sql.run('INSERT INTO relations (id,project_id,from_entity_id,to_entity_id,type,label,sentiment,strength,valid_from,valid_to,created_at,canon_status,evidence,updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', relation.id, relation.project_id, relation.from_entity_id, relation.to_entity_id, relation.type, relation.label, relation.sentiment, relation.strength, relation.valid_from, relation.valid_to, relation.created_at, relation.canon_status ?? 'candidate', relation.evidence ?? '', relation.updated_at ?? ''))
-      ids.forEach(refreshEntityMemory)
+    if (edit.action === 'semantic-audit') {
+      undoAudit(decoded.snapshot as Parameters<typeof undoAudit>[0])
+    } else if (edit.action === 'merge' && snapshot.entities) {
+      undoMerge(snapshot as Parameters<typeof undoMerge>[0], String(edit.target_id))
     } else if (edit.action === 'split' && snapshot.entity) {
       payload.createdIds?.forEach((id) => {
         sql.run("DELETE FROM memory_fts WHERE id IN (SELECT id FROM memory_chunks WHERE source_type='entity' AND source_id=?)", id)
@@ -161,14 +166,10 @@ worldRouter.post('/api/entity-edits/:editId/undo', (req, res) => {
       // 全部保留，不再把整张人物卡回滚到操作前
       const before = snapshot.entity
       const current = sql.get<{ name: string; data: string }>('SELECT name, data FROM entities WHERE id = ?', String(before.id))
-      if (!current) return  // 实体已删除：无事可做
-      let data: Record<string, unknown> = {}
-      try { data = JSON.parse(String(current.data || '{}')) } catch { /* ignore */ }
-      let beforeAliases: string[] = []
-      try { beforeAliases = Array.isArray(JSON.parse(String(before.data || '{}')).aliases) ? JSON.parse(String(before.data || '{}')).aliases : [] } catch { /* ignore */ }
-      const payloadInfo = (decoded.payload || {}) as { oldName?: string }
-      const aliases = [...new Set([...(Array.isArray(data.aliases) ? data.aliases.map(String) : []), ...(payloadInfo.oldName ? [payloadInfo.oldName] : [])])].filter((name) => name && name !== before.name)
-      data.aliases = aliases.length ? aliases : beforeAliases
+      if (!current) throw Object.assign(new Error('档案已被合并，请先撤销后续合并。'), { status: 409 })
+      const data = cardData(current.data)
+      data.aliases = aliases([...aliases(cardData(before.data).aliases), ...aliases(data.aliases)])
+        .filter(name => name !== before.name)
       sql.run('UPDATE entities SET name=?, data=?, updated_at=? WHERE id=?', String(before.name), JSON.stringify(data), sql.now(), String(before.id))
       refreshEntityMemory(String(before.id))
     } else if (snapshot.entity) {

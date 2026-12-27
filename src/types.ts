@@ -119,6 +119,7 @@ export interface Chapter {
 }
 
 export interface ChapterHistory {
+  repair_summary?: string
   id: string
   chapter_id: string
   title: string
@@ -160,6 +161,9 @@ export interface Volume {
 }
 
 export interface Entity {
+  tier?: import('../shared/characters.js').CharacterTier
+  mentions?: number
+  chapterCount?: number
   id: string
   project_id: string
   type: string
@@ -173,6 +177,7 @@ export interface Entity {
 }
 
 export interface Plotline {
+  priority: string
   id: string
   name: string
   type: string
@@ -322,13 +327,14 @@ export interface GenerationResult {
 export interface AnalysisJob {
   id: string
   project_id: string
+  incremental: number
   replace_candidates: number
   status: 'queued' | 'running' | 'paused' | 'canceled' | 'partial' | 'completed' | 'failed'
   stage: string
   progress: number
   message: string
   error: string
-  result: { entities?: number; events?: number; plotlines?: number; relations?: number; batches?: number; failures?: Array<{ chapterIds: string[]; message: string }>; disagreements?: Array<{ kind: string; label: string; detail: string }> }
+  result: { totalChapters?: number; updatedEntities?: number; facts?: number; entities?: number; events?: number; plotlines?: number; relations?: number; batches?: number; failures?: Array<{ chapterIds: string[]; message: string }>; disagreements?: Array<{ kind: string; label: string; detail: string }> }
   created_at: string
   updated_at: string
 }

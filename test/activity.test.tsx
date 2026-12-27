@@ -48,7 +48,7 @@ it('starts memory search empty, preserves explicit links and has no standalone w
   const render = (url: string) => renderToStaticMarkup(<MemoryRouter initialEntries={[url]}><ActivityProvider><MemoryLab /></ActivityProvider></MemoryRouter>)
   expect(render('/memory')).toMatch(/placeholder="输入关键词、人物名或剧情问题[^>]*><\/textarea>/)
   expect(render('/memory?q=潮汐')).toContain('>潮汐</textarea>')
-  const bible = renderToStaticMarkup(<MemoryRouter><WorldBible /></MemoryRouter>)
+  const bible = renderToStaticMarkup(<MemoryRouter><ActivityProvider><WorldBible /></ActivityProvider></MemoryRouter>)
   expect(bible).toContain('新建')
   expect(bible).not.toMatch(/AI 补全|AI 设定工坊|一键生成并写入设定/)
 })

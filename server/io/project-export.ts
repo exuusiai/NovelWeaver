@@ -1,3 +1,4 @@
+import { readStyleAnchor } from '../super-agent/style.ts'
 import { readPolicy } from '../planning/planning-policy.ts'
 import { sql } from '../core/db.ts'
 import { decodeRow } from '../routes/helpers.ts'
@@ -6,6 +7,7 @@ import { decodeRow } from '../routes/helpers.ts'
 export function buildProjectExport(projectId: string) {
   return {
     planningPolicy: readPolicy(projectId),
+    styleAnchor: readStyleAnchor(projectId),
     project: sql.get('SELECT * FROM projects WHERE id = ?', projectId),
     chapters: sql.all('SELECT * FROM chapters WHERE project_id = ? ORDER BY position', projectId),
     volumes: sql.all('SELECT * FROM volumes WHERE project_id = ? ORDER BY order_index', projectId),
@@ -31,6 +33,7 @@ export function buildProjectExport(projectId: string) {
     imports: sql.all('SELECT * FROM imports WHERE project_id = ?', projectId),
     reviews: sql.all('SELECT * FROM reviews WHERE project_id = ? ORDER BY created_at', projectId),
     generations: sql.all('SELECT id, project_id, task_type, input, context_snapshot, output, model, created_at, usage, used FROM generations WHERE project_id = ? ORDER BY created_at', projectId),
+    chapterRepairs: sql.all('SELECT r.* FROM chapter_repairs r JOIN chapter_history h ON h.id=r.history_id WHERE h.project_id=?', projectId),
     chapterHistory: sql.all(`SELECT h.* FROM chapter_history h JOIN chapters c ON c.id=h.chapter_id
       WHERE c.project_id=? ORDER BY h.created_at`, projectId),
     analysisRuns: sql.all('SELECT * FROM analysis_runs WHERE project_id = ? ORDER BY created_at', projectId),

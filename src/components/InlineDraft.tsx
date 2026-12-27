@@ -5,7 +5,7 @@ import { Button, Input, Textarea } from './ui'
 interface Props {
   name: string
   summary: string
-  kind: 'projects' | 'entities' | 'plotlines'
+  kind: 'projects' | 'entities'
   id: string
   refresh: () => Promise<void>
 }

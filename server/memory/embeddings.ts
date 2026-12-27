@@ -1,4 +1,5 @@
 import { db, sql } from '../core/db.ts'
+import { gatewayHeaders, gatewayRoot } from '../core/model-protocols.ts'
 import { getGenerationCredentials } from '../core/ai.ts'
 
 // Embedding support for gated retrieval. Chunks carry pre-computed vectors in
@@ -19,6 +20,7 @@ export function getEmbeddingModel() {
 }
 
 export function setEmbeddingModel(model: string) {
+  queryCache.clear()
   embeddingModel = model.trim()
   if (embeddingModel) void kickBackfill()
 }
@@ -39,23 +41,24 @@ export function embeddingStatus() {
 }
 
 export async function embedTexts(texts: string[]): Promise<number[][]> {
-  const { baseUrl, apiKey } = getGenerationCredentials()
-  if (!apiKey) throw Object.assign(new Error('未配置模型 API，无法生成向量。'), { code: 'MODEL_REQUIRED' })
+  const config = getGenerationCredentials()
+  if (!config.baseUrl || (!config.apiKey && !config.keyless)) throw Object.assign(new Error('未配置模型 API，无法生成向量。'), { code: 'MODEL_REQUIRED' })
+  if (config.protocol === 'anthropic') throw new Error('Anthropic Messages 不提供原生向量接口，请留空使用词法检索。')
+  const gemini = config.protocol === 'gemini'
+  const model = gemini ? 'models/' + embeddingModel.replace(/^models\//, '') : embeddingModel
+  const url = gatewayRoot(config) + (gemini ? '/' + model + ':batchEmbedContents' : '/embeddings')
   const results: number[][] = []
   for (let offset = 0; offset < texts.length; offset += EMBED_BATCH) {
     const batch = texts.slice(offset, offset + EMBED_BATCH)
-    const res = await fetch(`${baseUrl.replace(/\/$/, '')}/embeddings`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
-      body: JSON.stringify({ model: embeddingModel, input: batch }),
+    const res = await fetch(url, {
+      method: 'POST', headers: gatewayHeaders(config), redirect: 'error',
+      body: JSON.stringify(gemini ? { requests: batch.map(text => ({ model, content: { parts: [{ text }] } })) } : { model, input: batch }),
     })
-    if (!res.ok) {
-      const detail = (await res.text().catch(() => '')).slice(0, 160)
-      throw new Error(`向量接口失败（HTTP ${res.status}）：${detail}`)
-    }
-    const data = await res.json() as { data: Array<{ index: number; embedding: number[] }> }
-    const sorted = [...data.data].sort((a, b) => a.index - b.index)
-    results.push(...sorted.map((item) => item.embedding))
+    if (!res.ok) throw new Error(`向量接口失败（HTTP ${res.status}）`)
+    const data = await res.json() as { data: Array<{ index: number; embedding: number[] }>; embeddings: { values: number[] }[] }
+    const vectors = gemini ? data.embeddings.map(item => item.values) : data.data.sort((a,b) => a.index - b.index).map(item => item.embedding)
+    if (vectors.length !== batch.length) throw new Error('向量接口返回条数不符。')
+    results.push(...vectors)
   }
   return results
 }
@@ -93,7 +96,9 @@ async function backfillSweep() {
     `SELECT id, summary || ' ' || keywords || ' ' || content AS text FROM memory_chunks
       WHERE (embedding = '' OR embedding_model != ?) AND LENGTH(TRIM(text)) > 0 LIMIT 64`, embeddingModel)
   if (!rows.length) return 0
+  const model = embeddingModel
   const vectors = await embedTexts(rows.map((row) => row.text))
+  if (model !== embeddingModel) return 0
   const update = db.prepare('UPDATE memory_chunks SET embedding = ?, embedding_model = ? WHERE id = ?')
   rows.forEach((row, index) => update.run(JSON.stringify(vectors[index]), embeddingModel, row.id))
   return rows.length

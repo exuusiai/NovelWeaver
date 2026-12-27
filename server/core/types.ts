@@ -34,6 +34,10 @@ export interface ModelRequest {
 }
 
 export interface RuntimeModelConfig {
+  protocol: import('../../shared/gateway.ts').ModelProtocol
+  strongModel: string
+  extraHeaders: Record<string, string>
+  keyless: boolean
   baseUrl: string
   apiKey: string
   model: string

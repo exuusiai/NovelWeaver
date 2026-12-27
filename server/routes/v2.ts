@@ -1,3 +1,4 @@
+import { repairOutline, repairRequest } from '../super-agent/auto-repair.ts'
 import { readPolicy } from '../planning/planning-policy.ts'
 import { ledgerKeys } from '../../shared/planning.ts'
 import { isTransient } from '../../shared/transient.ts'
@@ -56,8 +57,14 @@ v2Router.post('/api/v2/projects/:projectId/one-click-undo', (req, res) => {
 })
 
 v2Router.patch('/api/plotlines/:id', wrap((req, res) => {
-  const body = z.object({ name: z.string().trim().min(1), summary: z.string() }).parse(req.body)
-  const update = sql.run('UPDATE plotlines SET name=?,summary=? WHERE id=?', body.name, body.summary, req.params.id)
+  const body = z.object({
+    name: z.string().trim().min(1), summary: z.string(),
+    type: z.string().trim().min(1).optional(), status: z.string().trim().min(1).optional(),
+    priority: z.enum(['high', 'normal', 'low']).optional(),
+  }).parse(req.body)
+  const update = sql.run(`UPDATE plotlines SET name=?,summary=?,type=COALESCE(?,type),
+    status=COALESCE(?,status),priority=COALESCE(?,priority) WHERE id=?`,
+    body.name, body.summary, body.type ?? null, body.status ?? null, body.priority ?? null, req.params.id)
   if (!update.changes) return res.status(404).json({ error: '故事线不存在。' })
   res.json({ ok: true })
 }))
@@ -392,6 +399,7 @@ v2Router.post('/api/projects/:projectId/memory/ppr-search', wrap(async (req, res
 v2Router.post('/api/v2/super-agent/read-draft', wrap(async (req, res) => {
   const input = z.object({
     projectId: z.string().min(1),
+    chapterId: z.string().optional(),
     prose: z.string().max(6000).regex(/\S/),
     goal: z.string().default(''),
     secretConstraints: z.array(z.string()).default([]),
@@ -405,6 +413,11 @@ v2Router.post('/api/v2/super-agent/read-draft', wrap(async (req, res) => {
 }))
 
 // True SSE Streaming Super Agent Writer-Reader Pipeline
+v2Router.post('/api/v2/projects/:projectId/chapters/:chapterId/repair-outline', wrap(async (req,res) => {
+  res.json(await repairOutline(String(req.params.projectId),String(req.params.chapterId),
+    repairRequest.parse(req.body),disconnectSignal(res)))
+}))
+
 v2Router.post('/api/v2/super-agent/scene-stream', async (req, res) => {
   const parsed = z.object({
     projectId: z.string().min(1),
@@ -423,7 +436,7 @@ v2Router.post('/api/v2/super-agent/scene-stream', async (req, res) => {
       desiredEmotion: z.string().optional(),
     }).optional(),
     foreshadowingIds: z.array(z.string()).optional(),
-    maxRevisions: z.number().int().min(0).max(3).optional(),
+    maxRevisions: z.number().int().min(0).optional(),
     useStrongWriter: z.boolean().optional(),
     skipReader: z.boolean().optional(),
     strictReader: z.boolean().optional(),
@@ -474,6 +487,9 @@ v2Router.post('/api/v2/super-agent/commit', wrap((req, res) => {
     chapterId: z.string().optional(),
     beatId: z.string().optional(),
     baseRevision: z.number().int().positive().optional(),
+    needsReview: z.boolean().optional(),
+    beatVersions: z.record(z.string(),z.string()).optional(),
+    expectedOutline: z.string().optional(),
     idempotencyKey: z.string().min(1).max(128).optional(),
     prose: z.string().regex(/\S/),
     mode: z.enum(['append', 'replace']).optional(),

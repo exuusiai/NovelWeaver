@@ -1,3 +1,5 @@
+import { finalePlan } from '../../shared/planning.ts'
+import { chapterDirectives } from '../planning/ending.ts'
 import { GameScriptDocumentSchema, ScreenplayDocumentSchema, isScriptFormat } from '../formats/format-renderers.ts'
 import { gameScriptIssues } from '../../shared/game-script.ts'
 import { chapterSecrets, leakedClauses, matchesProseRevision } from '../core/prose.ts'
@@ -77,7 +79,7 @@ export function registerTaskTools(registry: ToolRegistry, adapters: Adapters) {
         (plan.contextPolicy !== 'minimal' || task.continuityDepth === 'chapter') &&
         !(task.operation === 'draft' && task.continuityDepth === 'independent')
       )
-        selection = await selectSettings(run.projectId, excerpt ? task.goal + '\n' + excerpt.text : task.goal, task.knowledgeView)
+        selection = await selectSettings(run.projectId, [task.goal, excerpt?.text ?? run.request.chapterContent, run.request.chapterOutline].filter(Boolean).join('\n'), task.knowledgeView)
       if (plan.contextPolicy === 'minimal')
         selection.items = selection.items.filter((item) =>
           ['project', 'entity', 'fact', 'relation'].includes(item.kind),
@@ -191,7 +193,7 @@ export function registerTaskTools(registry: ToolRegistry, adapters: Adapters) {
       // per-call window, leaving less room for optional background.
       const packed = planning
         ? packPlanningContext(run.projectId, task.knowledgeView, selection,
-            Math.min(capacity, Math.max(1024, planningInputTokens - overhead)))
+            Math.min(capacity, Math.max(1024, planningInputTokens - overhead)), task.goal)
         : packContext(selection, capacity)
       run.state.sourceText = source
       run.state.contextOverhead = {
@@ -400,7 +402,7 @@ export function registerTaskTools(registry: ToolRegistry, adapters: Adapters) {
           const plans = [...ctx.report.included, ...ctx.report.trimmed].filter(item => item.kind === 'author')
           const current = packPlanningContext(run.projectId, task.knowledgeView, {
             items: plans, evidence: ctx.evidence, hits: [], excluded: [], diagnostics: [],
-          }, ctx.report.tokenBudget)
+          }, ctx.report.tokenBudget, task.goal)
           valid &&= current.text === ctx.text
         }
         // Creative drafts may use no citations. Validate the IDs they actually
@@ -539,6 +541,10 @@ function projectFormat(run: Run) {
 }
 
 function writingContract(run: Run, kind: string) {
+  const task = taskOfRun(run)
+  if (kind === 'outline') return { outputSchema: artifactContract(kind), writerDirectives: [finalePlan] }
+  if (kind === 'chapter_outline') return { outputSchema: artifactContract(kind),
+    writerDirectives: chapterDirectives(run.projectId, task.chapterId, task.knowledgeView.audience === 'author') }
   if (kind !== 'draft') return { outputSchema: artifactContract(kind) }
   const format = projectFormat(run)
   // A dialogue fragment must stay a fragment, even inside a structured script.
@@ -551,6 +557,8 @@ function writingContract(run: Run, kind: string) {
     scriptFormat: isScriptFormat(format) ? format : undefined,
     writerDirectives: [
       ...getFormatProfile(format).writerDirectives,
+      ...chapterDirectives(run.projectId, task.chapterId, task.fieldSources.knowledgeView !== 'user' || task.knowledgeView.audience === 'author'),
+      ...(run.adaptation!.plan.segmentCount > 1 ? ['分段写作时只在最后一段完成本章收束。'] : []),
       ...chapterSecrets(run.projectId, taskOfRun(run).chapterId).map(secret => '不可直接透露的秘密：' + secret),
     ],
     outputSchema: format === 'screenplay' ? z.toJSONSchema(ScreenplayDocumentSchema)

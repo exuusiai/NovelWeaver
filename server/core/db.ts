@@ -20,6 +20,10 @@ CREATE TABLE IF NOT EXISTS projects (
   status TEXT NOT NULL DEFAULT 'active', word_goal INTEGER NOT NULL DEFAULT 100000,
   imported INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS project_style_anchors (
+  project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+  voice TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS project_planning_policies (
   project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
   policy TEXT NOT NULL CHECK(json_valid(policy))
@@ -43,6 +47,10 @@ CREATE TABLE IF NOT EXISTS chapter_history (
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   title TEXT NOT NULL, content TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '',
   word_count INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS chapter_repairs (
+  history_id TEXT PRIMARY KEY REFERENCES chapter_history(id) ON DELETE CASCADE,
+  summary TEXT NOT NULL, before_plan TEXT NOT NULL, after_plan TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS chapter_outlines (
   chapter_id TEXT PRIMARY KEY REFERENCES chapters(id) ON DELETE CASCADE,
@@ -143,6 +151,10 @@ CREATE TABLE IF NOT EXISTS analysis_quality (
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   run_id TEXT, pass_name TEXT NOT NULL DEFAULT 'primary', metrics TEXT NOT NULL DEFAULT '{}',
   disagreements TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS dismissed_entity_pairs (
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  pair TEXT NOT NULL, PRIMARY KEY(project_id, pair)
 );
 CREATE TABLE IF NOT EXISTS entity_edits (
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -254,9 +266,9 @@ function seedDemo() {
   })
 
   const mainPlot = id(); const sisterPlot = id(); const arcPlot = id()
-  db.prepare('INSERT INTO plotlines VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(mainPlot, projectId, '第七码头之谜', 'main', '寻找被城市删除的第七码头，揭开雾港真实历史。', '#0c6f68', 'active', stamp)
-  db.prepare('INSERT INTO plotlines VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(sisterPlot, projectId, '林澈失踪', 'mystery', '追踪林澈留下的地图暗号与见证人。', '#b7613c', 'active', stamp)
-  db.prepare('INSERT INTO plotlines VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(arcPlot, projectId, '林雾的记忆', 'character', '林雾逐步发现自己曾用潮痕术删除记忆。', '#5c638f', 'active', stamp)
+  db.prepare('INSERT INTO plotlines (id,project_id,name,type,summary,color,status,created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(mainPlot, projectId, '第七码头之谜', 'main', '寻找被城市删除的第七码头，揭开雾港真实历史。', '#0c6f68', 'active', stamp)
+  db.prepare('INSERT INTO plotlines (id,project_id,name,type,summary,color,status,created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(sisterPlot, projectId, '林澈失踪', 'mystery', '追踪林澈留下的地图暗号与见证人。', '#b7613c', 'active', stamp)
+  db.prepare('INSERT INTO plotlines (id,project_id,name,type,summary,color,status,created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(arcPlot, projectId, '林雾的记忆', 'character', '林雾逐步发现自己曾用潮痕术删除记忆。', '#5c638f', 'active', stamp)
 
   const events = [
     ['石滩苏醒', '林雾在退潮石滩醒来并获得渗水地图。', '雾历317年·霜潮月·初三', mainPlot, chapterIds[0], ['林雾', '季岚'], '退潮石滩'],
@@ -285,6 +297,8 @@ seedDemo()
 
 // Lightweight column migrations for databases created before these fields existed.
 for (const statement of [
+  "ALTER TABLE plotlines ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal'",
+  "ALTER TABLE analysis_jobs ADD COLUMN incremental INTEGER NOT NULL DEFAULT 0",
   "ALTER TABLE generations ADD COLUMN usage TEXT NOT NULL DEFAULT ''",
   'ALTER TABLE generations ADD COLUMN used INTEGER NOT NULL DEFAULT -1',
   "ALTER TABLE memory_chunks ADD COLUMN embedding TEXT NOT NULL DEFAULT ''",

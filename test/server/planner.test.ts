@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 vi.mock('../../server/core/ai.ts', () => ({ structuredCompletion: vi.fn() }))
 
 import { structuredCompletion } from '../../server/core/ai.ts'
-import { chapterOutlineMarkdown, decomposeOutline, splitBook } from '../../server/planning/planner.ts'
+import { chapterOutlineMarkdown, decomposeOutline, splitBook, splitVolume } from '../../server/planning/planner.ts'
 
 const completion = vi.mocked(structuredCompletion)
 
@@ -78,19 +78,47 @@ describe('whole book planning', () => {
   })
 })
 
-it('falls back to batches after truncation and retries a short batch without losing preceding chapters', async () => {
+describe('resilient chapter windows', () => {
   const batch = (first: number, size: number) => JSON.stringify({ chapters: Array.from({ length: size }, (_, i) =>
-    ({ title: '封信' + (first + i), scenes: ['收到第' + (first + i) + '封信'] })) })
-  completion.mockReset()
-    .mockResolvedValueOnce(JSON.stringify({ volumes: [{ title: '信件', summary: '拆开信封', chapterCount: 23 }] }))
-    .mockRejectedValueOnce(Object.assign(new Error('输出截断'), { code: 'MODEL_OUTPUT_TRUNCATED' }))
-    .mockResolvedValueOnce(batch(1, 8))
-    .mockResolvedValueOnce(batch(9, 1))
-    .mockResolvedValueOnce(batch(9, 8))
-    .mockResolvedValueOnce(batch(17, 7))
-  const plan = await decomposeOutline({ projectName: '信', premise: '', outline: '共 23 章', lines: ['来信'] })
-  expect(completion.mock.calls[3][1]).toContain('第 9 至第 16 章')
-  expect(plan.volumes[0].chapters.map(c => c.title)).toEqual(Array.from({ length: 23 }, (_, i) => '封信' + (i + 1)))
+    ({ title: '封信' + (first + i), goal: '调查' + (first + i), scenes: ['收到信件'], exitState: '读完' + (first + i) })) })
+  const split = (chapterCount = 10) => splitVolume({ name: '信', format: 'novel', premise: '', outline: '', lines: [] },
+    { title: '信件', summary: '拆开信封', chapterCount }, [], [])
+  beforeEach(() => { completion.mockReset() })
+
+  it('keeps seven chapters and requests only the remaining three with continuity', async () => {
+    completion.mockResolvedValueOnce(batch(1, 7)).mockResolvedValueOnce(batch(8, 3))
+    const { chapters } = await split()
+    expect(completion).toHaveBeenCalledTimes(2)
+    expect(completion.mock.calls[1][1]).toContain('第 8 至第 10 章')
+    expect(completion.mock.calls[1][1]).toContain('"previousExit":"读完7"')
+    expect(chapters.map(c => c.title)).toEqual(Array.from({ length: 10 }, (_, i) => '封信' + (i + 1)))
+  })
+  it('trims twelve chapters to ten', async () => {
+    completion.mockResolvedValueOnce(batch(1, 12))
+    const { chapters } = await split()
+    expect(chapters).toHaveLength(10)
+    expect(chapters[9]).toMatchObject({ title: '封信10', purpose: '调查10' })
+    expect(completion).toHaveBeenCalledTimes(1)
+  })
+  it('limits short batches to two continuations', async () => {
+    completion.mockResolvedValueOnce(batch(1, 7)).mockResolvedValueOnce(batch(8, 1)).mockResolvedValueOnce(batch(9, 1))
+    await expect(split()).rejects.toThrow('第 10 至第 10 章')
+    expect(completion).toHaveBeenCalledTimes(3)
+  })
+  it('shrinks truncated windows and retains each partial answer', async () => {
+    completion.mockRejectedValueOnce(Object.assign(new Error('输出截断'), { code: 'MODEL_OUTPUT_TRUNCATED' }))
+      .mockResolvedValueOnce(batch(1, 5)).mockResolvedValueOnce(batch(6, 2)).mockResolvedValueOnce(batch(8, 3))
+      .mockResolvedValueOnce(batch(11, 2))
+    const plan = await split(12)
+    expect(completion.mock.calls[3][1]).toContain('第 8 至第 10 章')
+    expect(plan.chapters.map(c => c.title)).toEqual(Array.from({ length: 12 }, (_, i) => '封信' + (i + 1)))
+  })
+  it('splits 48 chapters in five consecutive windows', async () => {
+    for (const start of [1, 11, 21, 31, 41]) completion.mockResolvedValueOnce(batch(start, 10))
+    const plan = await split(48)
+    expect(completion.mock.calls[4][1]).toContain('第 41 至第 48 章')
+    expect(plan.chapters.map(c => c.title)).toEqual(Array.from({ length: 48 }, (_, i) => '封信' + (i + 1)))
+  })
 })
 
 describe('countdown outline regression', () => {
@@ -188,9 +216,47 @@ it('plans the million-character budget in focused, consecutive batches with exac
       ({ title: '来信' + (Number(first) + i), targetWords: 500, scenes: ['收到信件'] })) })
   })
   const plan = await decomposeOutline({ projectName: '长篇', premise: '', outline: '远行', planningPolicy: policy })
-  expect(ranges).toHaveLength(28)
-  expect(Math.max(...ranges)).toBe(15)
+  expect(ranges).toHaveLength(35)
+  expect(Math.max(...ranges)).toBe(10)
   for (const volume of plan.volumes)
     expect(volume.chapters.map(c => c.title)).toEqual(Array.from({ length: 48 }, (_, i) => '来信' + (i + 1)))
   expect(plan.volumes.flatMap(v => v.chapters).reduce((sum, ch) => sum + ch.targetWords, 0)).toBe(1008000)
+})
+
+describe('ending architecture', () => {
+  it('computes roles from all volumes, including a still-empty last volume and a single chapter book', async () => {
+    const { chapterArcRole, chapterArcRoles } = await import('../../shared/planning.ts')
+    expect(Array.from({ length: 4 }, (_,i) => chapterArcRole(0, 2, i, 4)))
+      .toEqual(['opening','development','development','volume_finale'])
+    expect(Array.from({ length: 5 }, (_,i) => chapterArcRole(1, 2, i, 5)))
+      .toEqual(['volume_opening','development','climax','climax','finale'])
+    expect(chapterArcRole(0, 1, 0, 1)).toBe('finale')
+    const chapters = [{ id: 'a', volume_id: 'v', position: 5 }]
+    expect(chapterArcRoles([{ id: 'v', order_index: 0 }, { id: 'w', order_index: 1 }], chapters).get('a')).toBe('volume_finale')
+  })
+
+  it('targets only the correct final window after a short model response, across a batch boundary', async () => {
+    completion.mockReset()
+    const prompts: string[] = []
+    completion.mockImplementation(async (_system, prompt) => {
+      prompts.push(prompt)
+      if (prompt.includes('把大纲拆成')) return JSON.stringify({ volumes: [
+        { title: '开端', summary: '离家', chapterCount: 1 }, { title: '归途', summary: '还乡', chapterCount: 12 },
+      ] })
+      const [, first, last] = prompt.match(/本卷第 (\d+) 至第 (\d+) 章/)!
+      return JSON.stringify({ chapters: Array.from({ length: first === '11' ? 1 : Number(last) - Number(first) + 1 },
+        (_,i) => ({ title: '路' + (Number(first) + i), summary: '走过' })) })
+    })
+    await decomposeOutline({ projectName: '回家', premise: '乡愁', outline: '归途漫长。' })
+    expect(prompts[0]).toContain('明确标记最后一卷为终卷')
+    expect(prompts[1]).toContain('卷末高潮收束')
+    expect(prompts[1]).not.toContain('必须写成全书大结局')
+    expect(prompts[2]).toContain('第 10 章是全书总高潮')
+    expect(prompts[2]).not.toContain('必须写成全书大结局')
+    for (const p of prompts.slice(3)) {
+      expect(p).toContain('第 12 章必须写成全书大结局')
+      expect(p).toContain('禁止以悬念')
+    }
+    expect(prompts).toHaveLength(5)
+  })
 })
